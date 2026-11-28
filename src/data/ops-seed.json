@@ -1,0 +1,23 @@
+{
+  "services": [
+    { "id": "svc-api", "name": "API Gateway", "tier": "tier1", "createdAt": "2026-11-15T00:00:00.000Z", "updatedAt": "2026-11-15T00:00:00.000Z" },
+    { "id": "svc-payments", "name": "Payments", "tier": "tier1", "createdAt": "2026-11-15T00:00:00.000Z", "updatedAt": "2026-11-15T00:00:00.000Z" },
+    { "id": "svc-checkout", "name": "Checkout", "tier": "tier1", "createdAt": "2026-11-15T00:00:00.000Z", "updatedAt": "2026-11-15T00:00:00.000Z" },
+    { "id": "svc-auth", "name": "Authentication", "tier": "tier2", "createdAt": "2026-11-15T00:00:00.000Z", "updatedAt": "2026-11-15T00:00:00.000Z" },
+    { "id": "svc-notifications", "name": "Notifications", "tier": "tier3", "createdAt": "2026-11-15T00:00:00.000Z", "updatedAt": "2026-11-15T00:00:00.000Z" }
+  ],
+  "alerts": [
+    { "id": "alert-api-5xx", "serviceId": "svc-api", "title": "Elevated 5xx responses", "status": "firing", "severity": "critical", "createdAt": "2026-11-15T00:00:00.000Z", "resolvedAt": null },
+    { "id": "alert-payment-latency", "serviceId": "svc-payments", "title": "Payment authorization latency", "status": "firing", "severity": "high", "createdAt": "2026-11-15T00:00:00.000Z", "resolvedAt": null },
+    { "id": "alert-checkout-errors", "serviceId": "svc-checkout", "title": "Checkout error rate above threshold", "status": "firing", "severity": "high", "createdAt": "2026-11-15T00:00:00.000Z", "resolvedAt": null },
+    { "id": "alert-auth-timeout", "serviceId": "svc-auth", "title": "Authentication timeout recovered", "status": "resolved", "severity": "medium", "createdAt": "2026-11-15T00:00:00.000Z", "resolvedAt": "2026-11-15T01:00:00.000Z" },
+    { "id": "alert-notification-queue", "serviceId": "svc-notifications", "title": "Notification queue backlog cleared", "status": "resolved", "severity": "low", "createdAt": "2026-11-15T00:00:00.000Z", "resolvedAt": "2026-11-15T01:00:00.000Z" },
+    { "id": "alert-api-cpu", "serviceId": "svc-api", "title": "API CPU saturation recovered", "status": "resolved", "severity": "medium", "createdAt": "2026-11-15T00:00:00.000Z", "resolvedAt": "2026-11-15T01:00:00.000Z" }
+  ],
+  "incidents": [],
+  "runbooks": [
+    { "id": "runbook-checkout", "serviceId": "svc-checkout", "title": "Checkout incident runbook", "content": "Check payment gateway latency, validate checkout routes, inspect error rate, and roll back recent releases if needed.", "tier": "tier1" },
+    { "id": "runbook-payments", "serviceId": "svc-payments", "title": "Payments incident runbook", "content": "Verify authorization providers, inspect payment queue depth, and fail over to the secondary processor if retries exceed the threshold.", "tier": "tier1" },
+    { "id": "runbook-auth", "serviceId": "svc-auth", "title": "Authentication incident runbook", "content": "Check identity provider health, token signing status, login error rate, and authentication dependencies.", "tier": "tier2" }
+  ]
+}
