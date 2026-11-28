@@ -1,0 +1,161 @@
+import express from "express";
+import type { ErrorRequestHandler, Express } from "express";
+import { z } from "zod";
+import {
+  UnknownStrategyError,
+  type ChatRequest,
+} from "../services/chat.ts";
+
+const chatRequestSchema = z.object({
+  message: z.string().trim().min(1),
+  strategy: z.string().trim().default("react"),
+  reflect: z.boolean().default(false),
+});
+
+const traceEventSchema = z.union([
+  z.object({ type: z.literal("thought"), content: z.string() }),
+  z.object({
+    type: z.literal("action"),
+    tool: z.string(),
+    args: z.record(z.string(), z.unknown()),
+  }),
+  z.object({ type: z.literal("observation"), content: z.string() }),
+  z.object({ type: z.literal("plan"), steps: z.array(z.string()) }),
+  z.object({
+    type: z.literal("critique"),
+    source: z.literal("replanner"),
+    content: z.string(),
+    decision: z.enum(["follow", "adjust", "end"]),
+    remainingSteps: z.array(z.string()),
+  }),
+  z.object({
+    type: z.literal("critique"),
+    source: z.literal("reflection"),
+    content: z.string(),
+    approved: z.boolean(),
+    feedback: z.string(),
+    reflection: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal("answer"),
+    content: z.string(),
+    approved: z.boolean().optional(),
+  }),
+]);
+
+const chatResultSchema = z.object({
+  answer: z.string(),
+  trace: z.array(traceEventSchema),
+  metrics: z.object({
+    llmCalls: z.number().int().nonnegative(),
+    latencyMs: z.number().nonnegative(),
+  }),
+});
+
+export interface ChatAppOptions {
+  chatService: {
+    run(request: ChatRequest): Promise<unknown>;
+  };
+  timeoutMs?: number;
+}
+
+const DEFAULT_TIMEOUT_MS = 180_000;
+
+class RequestTimeoutError extends Error {
+  constructor() {
+    super("Request timed out");
+    this.name = "RequestTimeoutError";
+  }
+}
+
+function isMalformedJson(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "type" in error &&
+    error.type === "entity.parse.failed"
+  );
+}
+
+function runWithDeadline<T>(
+  operation: () => Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const execution = Promise.resolve().then(operation);
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new RequestTimeoutError()), timeoutMs);
+  });
+  return Promise.race([execution, deadline]).finally(() => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  });
+}
+
+export function createChatApp(options: ChatAppOptions): Express {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error("timeoutMs must be a positive finite number.");
+  }
+
+  const app = express();
+  app.use(express.json());
+  app.post("/chat", async (request, response, next) => {
+    const parsed = chatRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({ issues: parsed.error.issues });
+      return;
+    }
+
+    try {
+      const result = chatResultSchema.parse(
+        await runWithDeadline(
+          () => options.chatService.run(parsed.data),
+          timeoutMs,
+        ),
+      );
+      response.status(200).json({
+        answer: result.answer,
+        trace: result.trace,
+        metrics: result.metrics,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+  const errorHandler: ErrorRequestHandler = (error, _request, response, next) => {
+    if (response.headersSent) {
+      next(error);
+      return;
+    }
+    if (isMalformedJson(error)) {
+      response.status(400).json({
+        issues: [
+          {
+            code: "invalid_json",
+            path: [],
+            message: "Malformed JSON body",
+          },
+        ],
+      });
+      return;
+    }
+    if (error instanceof UnknownStrategyError) {
+      response.status(422).json({
+        error: "Unknown strategy",
+        strategy: error.strategy,
+      });
+      return;
+    }
+    if (error instanceof RequestTimeoutError) {
+      response.status(504).json({ error: "Request timed out" });
+      return;
+    }
+
+    console.error("Chat request failed.", error);
+    response.status(500).json({ error: "Chat processing failed" });
+  };
+  app.use(errorHandler);
+  return app;
+}
