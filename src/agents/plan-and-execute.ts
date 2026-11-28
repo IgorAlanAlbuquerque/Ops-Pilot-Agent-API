@@ -6,6 +6,7 @@ import type { OpsStore } from "../models/ops-store.ts";
 import { primarySeed } from "../services/seed-data.ts";
 import { createModel } from "./model.ts";
 import { invokeStructuredOutput } from "./structured-output.ts";
+import type { FetchLike } from "../services/provider-status.ts";
 import { createOpsTools, invokeOpsTool } from "./tools.ts";
 import { STRUCTURED_ANSWER_STYLE } from "./answer-style.ts";
 import {
@@ -26,6 +27,7 @@ const executorSchema = z.object({
     "open_incident",
     "resolve_incident",
     "consult_runbook",
+    "check_provider_status",
   ]),
   args: z.record(z.string(), z.unknown()),
 });
@@ -41,12 +43,7 @@ interface PlanOutput extends Record<string, unknown> {
 }
 
 interface ExecutorOutput extends Record<string, unknown> {
-  tool:
-    | "list_alerts"
-    | "list_incidents"
-    | "open_incident"
-    | "resolve_incident"
-    | "consult_runbook";
+  tool: z.infer<typeof executorSchema>["tool"];
   args: Record<string, unknown>;
 }
 
@@ -91,6 +88,8 @@ export interface PlanAndExecuteDependencies {
   store: OpsStore;
   modelFactory?: () => BaseChatModel;
   enableReplanner?: boolean;
+  /** Network access for check_provider_status; defaults to the global fetch. */
+  fetch?: FetchLike;
 }
 
 export function createPlanAndExecuteStrategy(
@@ -106,7 +105,7 @@ export function createPlanAndExecuteStrategy(
       } = reasoningInputSchema.parse(input);
       const startedAt = Date.now();
       const model = (dependencies.modelFactory ?? createModel)();
-      const tools = createOpsTools(dependencies.store);
+      const tools = createOpsTools(dependencies.store, { fetch: dependencies.fetch });
       const enableReplanner = dependencies.enableReplanner ?? true;
 
       const planner = async (state: typeof PlanExecuteState.State) => {
@@ -117,7 +116,7 @@ export function createPlanAndExecuteStrategy(
             {
               role: "system",
               content:
-                "Create short, ordered operational steps for the request. Each step must be executable using list_alerts, list_incidents, open_incident, resolve_incident, or consult_runbook. Return at most eight steps.",
+                "Create short, ordered operational steps for the request. Each step must be executable using list_alerts, list_incidents, open_incident, resolve_incident, consult_runbook, or check_provider_status (use it when an external provider such as GitHub or Cloudflare may be the cause). Return at most eight steps.",
             },
             { role: "user", content: state.input },
           ],
@@ -172,6 +171,7 @@ export function createPlanAndExecuteStrategy(
                   },
                   { name: "resolve_incident", arguments: { id: "existing incident id" } },
                   { name: "consult_runbook", arguments: { service: "existing service id or name" } },
+                  { name: "check_provider_status", arguments: { provider: "github|cloudflare" } },
                 ],
                 currentData: { services, alerts, incidents },
                 completedSteps: state.done,

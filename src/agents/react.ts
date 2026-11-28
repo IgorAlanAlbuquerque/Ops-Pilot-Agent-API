@@ -5,6 +5,7 @@ import { createReactAgent } from "@langchain/langgraph/prebuilt";
 import { InMemoryOpsStore } from "../models/in-memory-ops-store.ts";
 import type { OpsStore } from "../models/ops-store.ts";
 import { createModel } from "./model.ts";
+import type { FetchLike } from "../services/provider-status.ts";
 import { createOpsTools } from "./tools.ts";
 import { primarySeed } from "../services/seed-data.ts";
 import {
@@ -22,6 +23,8 @@ import {
 export interface ReactStrategyDependencies {
   store: OpsStore;
   modelFactory?: () => BaseChatModel;
+  /** Network access for check_provider_status; defaults to the global fetch. */
+  fetch?: FetchLike;
 }
 
 export function createReactStrategy(
@@ -40,6 +43,7 @@ export function createReactStrategy(
       let executedToolCalls = 0;
       const tools = Object.values(
         createOpsTools(dependencies.store, {
+          fetch: dependencies.fetch,
           beforeToolCall: () => {
             if (executedToolCalls >= maxIterations) {
               blockedToolCall = true;

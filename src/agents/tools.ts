@@ -2,6 +2,11 @@ import { tool } from "@langchain/core/tools";
 import { z } from "zod";
 import type { OpsStore } from "../models/ops-store.ts";
 import { createIncidentOperations } from "../services/incident-operations.ts";
+import {
+  createProviderStatusChecker,
+  providerSchema,
+  type FetchLike,
+} from "../services/provider-status.ts";
 import type { OperationalToolName } from "./types.ts";
 
 export const listAlertsInputSchema = z.object({
@@ -34,12 +39,23 @@ export const consultRunbookInputSchema = z.object({
     .describe("Nome ou ID do serviço cujo runbook deve ser consultado."),
 });
 
+export const checkProviderStatusInputSchema = z.object({
+  provider: providerSchema
+    .describe(
+      "Provedor externo cuja status page pública será consultada: github ou cloudflare; padrão github.",
+    )
+    .default("github"),
+});
+
 export interface OpsToolOptions {
   beforeToolCall?: (toolName: string, args: unknown) => boolean;
+  /** Network access for check_provider_status; defaults to the global fetch. Injected in tests and benchmarks. */
+  fetch?: FetchLike;
 }
 
 export function createOpsTools(store: OpsStore, options: OpsToolOptions = {}) {
   const operations = createIncidentOperations(store);
+  const providerStatus = createProviderStatusChecker({ fetch: options.fetch });
 
   const listAlerts = tool(
     async ({ status }) => {
@@ -119,7 +135,29 @@ export function createOpsTools(store: OpsStore, options: OpsToolOptions = {}) {
     },
   );
 
-  return { listAlerts, listIncidents, openIncident, resolveIncident, consultRunbook };
+  const checkProviderStatus = tool(
+    async ({ provider }) => {
+      if (options.beforeToolCall?.("check_provider_status", { provider }) === false) {
+        return JSON.stringify({ error: "Iteration limit reached; operation not executed." });
+      }
+      return providerStatus.check(provider);
+    },
+    {
+      name: "check_provider_status",
+      description:
+        "Propósito: consultar a status page pública de um provedor externo. Use quando houver suspeita de problema externo, para responder se o problema é nosso ou do provedor, ou quando uma dependência parecer fora do ar. Campo provider aceita github ou cloudflare e usa github por padrão. Resultado: uma linha com indicador e descrição do status, ou uma linha de erro legível se a status page não responder. Operação somente leitura.",
+      schema: checkProviderStatusInputSchema,
+    },
+  );
+
+  return {
+    listAlerts,
+    listIncidents,
+    openIncident,
+    resolveIncident,
+    consultRunbook,
+    checkProviderStatus,
+  };
 }
 
 export async function invokeOpsTool(
@@ -138,5 +176,7 @@ export async function invokeOpsTool(
       return tools.resolveIncident.invoke(resolveIncidentInputSchema.parse(args));
     case "consult_runbook":
       return tools.consultRunbook.invoke(consultRunbookInputSchema.parse(args));
+    case "check_provider_status":
+      return tools.checkProviderStatus.invoke(checkProviderStatusInputSchema.parse(args));
   }
 }

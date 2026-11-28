@@ -389,3 +389,82 @@ test("Plan-and-Execute never executes more than eight steps total", async () => 
   assert.equal(result.metrics.llmCalls, 17);
   assert.match(result.answer, /eight-step limit/i);
 });
+
+class ToolNameCapturingModel extends FakeListChatModel {
+  constructor(
+    params: ConstructorParameters<typeof FakeListChatModel>[0],
+    readonly boundToolNames: string[] = [],
+  ) {
+    super(params);
+  }
+
+  override bindTools(
+    tools: Parameters<FakeListChatModel["bindTools"]>[0],
+  ): ReturnType<FakeListChatModel["bindTools"]> {
+    for (const candidate of tools) {
+      if (candidate && typeof candidate === "object" && "name" in candidate) {
+        this.boundToolNames.push(String(candidate.name));
+      }
+    }
+    return super.bindTools(tools);
+  }
+}
+
+test("ReAct binds check_provider_status alongside the existing operational tools", async () => {
+  const model = new ToolNameCapturingModel({ responses: ["No external check needed."] });
+  const strategy = createReactStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+  });
+
+  await strategy.run({ input: "Is anything wrong?", maxIterations: 2 });
+
+  assert.deepEqual([...new Set(model.boundToolNames)].sort(), [
+    "check_provider_status",
+    "consult_runbook",
+    "list_alerts",
+    "list_incidents",
+    "open_incident",
+    "resolve_incident",
+  ]);
+});
+
+test("Plan-and-Execute executes check_provider_status through an injected fetch", async () => {
+  const requested: string[] = [];
+  const model = new FakeListChatModel({
+    responses: [
+      JSON.stringify({ steps: ["Check Cloudflare status."] }),
+      JSON.stringify({ tool: "check_provider_status", args: { provider: "cloudflare" } }),
+    ],
+  });
+  const strategy = createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+    enableReplanner: false,
+    fetch: async (url) => {
+      requested.push(url);
+      return new Response(
+        JSON.stringify({ status: { indicator: "minor", description: "Partially Degraded Service" } }),
+        { status: 200 },
+      );
+    },
+  });
+
+  const result = await strategy.run({
+    input: "Is the checkout problem ours or Cloudflare's?",
+    maxIterations: 2,
+  });
+
+  assert.deepEqual(
+    result.trace.find((event) => event.type === "action"),
+    { type: "action", tool: "check_provider_status", args: { provider: "cloudflare" } },
+  );
+  assert.ok(
+    result.trace.some(
+      (event) =>
+        event.type === "observation" &&
+        event.content === "cloudflare: minor — Partially Degraded Service",
+    ),
+  );
+  assert.deepEqual(requested, ["https://www.cloudflarestatus.com/api/v2/status.json"]);
+});

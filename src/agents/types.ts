@@ -5,7 +5,8 @@ export type OperationalToolName =
   | "list_incidents"
   | "open_incident"
   | "resolve_incident"
-  | "consult_runbook";
+  | "consult_runbook"
+  | "check_provider_status";
 
 export type PlanStep = string;
 
