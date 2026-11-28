@@ -1,0 +1,14 @@
+{
+  "chat.tools.terminal.autoApprove": {
+    "/^npm run(?:\\s|$)/": true,
+    "npm run test": true,
+    "/^npx tsc(?:\\s|$)/": true,
+    "/^node(?:\\s|$)/": true,
+    "/^git (?:status|diff|add|commit)(?:\\s|$)/": true,
+    "/(?:^|[;&|]\\s*)rm\\s+-rf(?:\\s|$)/": false,
+    "/(?:^|[;&|]\\s*)sudo(?:\\s|$)/": false,
+    "/git push --force(?:\\s|$)/": false,
+    "/\\.env(?:$|\\s|['\";,)\\\\/])/": false
+  },
+  "chat.tools.terminal.ignoreDefaultAutoApproveRules": true
+}

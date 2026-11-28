@@ -1,0 +1,27 @@
+{
+  "name": "ops-pilot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --env-file-if-exists=.env --import tsx src/index.ts",
+    "arena": "node --env-file-if-exists=.env --import tsx src/arena.ts",
+    "bench": "node --env-file-if-exists=.env --import tsx src/bench.ts",
+    "seed": "node --import tsx src/seed.ts",
+    "test": "node --env-file-if-exists=.env --import tsx --test \"src/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@langchain/core": "latest",
+    "@langchain/langgraph": "latest",
+    "@langchain/openai": "latest",
+    "express": "latest",
+    "zod": "latest"
+  },
+  "devDependencies": {
+    "@types/express": "latest",
+    "@types/node": "latest",
+    "tsx": "latest",
+    "typescript": "latest"
+  }
+}

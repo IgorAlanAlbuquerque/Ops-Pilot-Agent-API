@@ -1,0 +1,17 @@
+node_modules
+.env
+env.*
+dist
+build/
+*.log
+.env*
+!.env.exemple
+/data/
+
+.github/skills/speckit*
+.claude/skills/speckit*
+.agents/skills/speckit*
+.specify/*
+!.specify/memory/
+.specify/memory/*
+!.specify/memory/constitution.md
