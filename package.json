@@ -7,6 +7,7 @@
     "dev": "node --env-file-if-exists=.env --import tsx src/index.ts",
     "arena": "node --env-file-if-exists=.env --import tsx src/arena.ts",
     "bench": "node --env-file-if-exists=.env --import tsx src/bench.ts",
+    "mcp": "node --env-file-if-exists=.env --import tsx src/mcp/server.ts",
     "seed": "node --import tsx src/seed.ts",
     "test": "node --env-file-if-exists=.env --import tsx --test \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
@@ -15,6 +16,7 @@
     "@langchain/core": "latest",
     "@langchain/langgraph": "latest",
     "@langchain/openai": "latest",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "express": "latest",
     "zod": "latest"
   },
