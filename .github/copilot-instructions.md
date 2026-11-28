@@ -12,6 +12,7 @@ OpusPilot é um copiloto de plantão para gerenciar alertas e incidentes de prod
 - `npm run dev` — inicia `src/index.ts`.
 - `npm run arena` — inicia `src/arena.ts`.
 - `npm run bench` — inicia `src/bench.ts`.
+- `npm run mcp` — inicia o MCP server `opspilot` (stdio) em `src/mcp/server.ts`. Em clientes MCP use `npm run --silent mcp` (ou o comando `node` direto): sem `--silent` o npm imprime o banner no stdout e corrompe o protocolo. No server, nunca escreva no stdout; diagnóstico vai para o stderr.
 - `npm run test` — executa os testes em `src/**/*.test.ts`.
 - `npm run typecheck` — executa `tsc --noEmit`.
 

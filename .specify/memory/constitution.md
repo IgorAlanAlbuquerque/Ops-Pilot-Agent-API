@@ -4,9 +4,9 @@
 
 ### I. Camadas Explícitas e Validação nas Fronteiras
 A aplicação MUST ser organizada em Model, Service e Controller. As dependências fluem das bordas
-HTTP/CLI para os serviços e destes para os modelos e a persistência; o domínio MUST NOT realizar
-I/O diretamente. Entradas e saídas nas fronteiras HTTP e CLI MUST ser validadas com Zod antes de
-serem encaminhadas ao domínio.
+HTTP/CLI/MCP para os serviços e destes para os modelos e a persistência; o domínio MUST NOT
+realizar I/O diretamente. Entradas e saídas nas fronteiras HTTP, CLI e MCP MUST ser validadas com
+Zod antes de serem encaminhadas ao domínio.
 
 ### II. Erros Explícitos e Efeitos Colaterais nas Bordas
 Falhas previsíveis MUST ser representadas como erros de domínio e traduzidas em respostas HTTP ou
@@ -45,6 +45,13 @@ e reverter.
   `.gitignore`.
 - Zod para validação.
 - LangChain/LangGraph para a APO, usando OpenRouter.
+- `@modelcontextprotocol/sdk` para o MCP server `opspilot` (transporte stdio, `src/mcp/server.ts`).
+  Suas tools MUST reutilizar o mesmo `OpsStore` (uma instância por processo) e os mesmos schemas
+  Zod e descrições das tools do agente; definições paralelas são proibidas.
+- No MCP server stdio, o stdout é exclusivo do protocolo: o código MUST NOT escrever nele
+  (`console.log`, `console.info`, `process.stdout.write`) e todo diagnóstico MUST ir para o stderr.
+  O server MUST NOT importar entrypoints que escrevem no stdout (`src/index.ts`, `src/seed.ts`,
+  `src/arena.ts`, `src/bench.ts`).
 - `node:test` via `tsx` para testes.
 
 Comandos:
@@ -53,6 +60,9 @@ Comandos:
 - `npm run arena` — inicia `src/arena.ts`.
 - `npm run bench` — inicia `src/bench.ts`.
 - `npm run seed` — executa `src/seed.ts`.
+- `npm run mcp` — inicia o MCP server `opspilot` (stdio). Clientes MCP MUST usar
+  `npm run --silent mcp` ou o comando `node` direto, pois sem `--silent` o npm imprime o banner no
+  stdout e corrompe o protocolo.
 - `npm run test` — executa os testes em `src/**/*.test.ts`.
 - `npm run typecheck` — executa `tsc --noEmit`.
 
@@ -83,4 +93,4 @@ OpusPilot. Os arquivos de orientação dos agentes (`CLAUDE.md`, quando existir,
   revisões de código MUST verificar aderência aos princípios. Desvios MUST ser justificados por
   escrito no plano da feature.
 
-**Version**: 1.2.0 | **Ratified**: 2026-11-12 | **Last Amended**: 2026-11-28
+**Version**: 1.3.0 | **Ratified**: 2026-11-12 | **Last Amended**: 2026-11-28
