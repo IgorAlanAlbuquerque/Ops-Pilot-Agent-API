@@ -1,0 +1,116 @@
+import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
+import type { BaseMessage } from "@langchain/core/messages";
+import { GraphRecursionError } from "@langchain/langgraph";
+import { createReactAgent } from "@langchain/langgraph/prebuilt";
+import { InMemoryOpsStore } from "../models/in-memory-ops-store.ts";
+import type { OpsStore } from "../models/ops-store.ts";
+import { createModel } from "./model.ts";
+import { createOpsTools } from "./tools.ts";
+import { primarySeed } from "../services/seed-data.ts";
+import {
+  countAiMessages,
+  lastText,
+  toTrace,
+} from "./trace.ts";
+import { STRUCTURED_ANSWER_STYLE } from "./answer-style.ts";
+import {
+  reasoningInputSchema,
+  type ReasoningResult,
+  type ReasoningStrategy,
+} from "./types.ts";
+
+export interface ReactStrategyDependencies {
+  store: OpsStore;
+  modelFactory?: () => BaseChatModel;
+}
+
+export function createReactStrategy(
+  dependencies: ReactStrategyDependencies,
+): ReasoningStrategy {
+  return {
+    name: "react",
+    async run(input) {
+      const {
+        input: request,
+        maxIterations,
+        responseStyle,
+      } = reasoningInputSchema.parse(input);
+      const startedAt = Date.now();
+      const model = (dependencies.modelFactory ?? createModel)();
+      let executedToolCalls = 0;
+      const tools = Object.values(
+        createOpsTools(dependencies.store, {
+          beforeToolCall: () => {
+            if (executedToolCalls >= maxIterations) {
+              blockedToolCall = true;
+              return false;
+            }
+            executedToolCalls += 1;
+            return true;
+          },
+        }),
+      );
+      const agent = createReactAgent({
+        llm: model,
+        tools,
+        ...(responseStyle === "structured"
+          ? { prompt: STRUCTURED_ANSWER_STYLE }
+          : {}),
+      });
+      let lastMessages: BaseMessage[] = [];
+      let reachedGraphLimit = false;
+      let blockedToolCall = false;
+      const recursionLimit = Math.min(12, maxIterations * 2 + 1);
+
+      try {
+        const stream = await agent.stream(
+          { messages: [{ role: "user", content: request }] },
+          { recursionLimit, streamMode: "values" },
+        );
+        for await (const state of stream) {
+          lastMessages = state.messages;
+        }
+      } catch (error) {
+        if (error instanceof GraphRecursionError) {
+          reachedGraphLimit = true;
+        } else {
+          throw error;
+        }
+      }
+
+      const trace = toTrace(lastMessages);
+      const finalText = lastText(lastMessages);
+      let answer = finalText;
+      const limitReached =
+        reachedGraphLimit ||
+        blockedToolCall ||
+        (!finalText && executedToolCalls >= maxIterations);
+      if (limitReached) {
+        answer = `Iteration limit reached after ${executedToolCalls} tool operation(s). ${finalText}`.trim();
+      }
+      if (!answer) {
+        throw new Error("The reasoning model did not return a final answer.");
+      }
+      if (trace.at(-1)?.type !== "answer") {
+        trace.push({ type: "answer", content: answer });
+      }
+
+      const result: ReasoningResult = {
+        answer,
+        trace,
+        metrics: {
+          llmCalls: countAiMessages(lastMessages),
+          latencyMs: Date.now() - startedAt,
+        },
+      };
+      return result;
+    },
+  };
+}
+
+export const reactStrategy: ReasoningStrategy = {
+  name: "react",
+  async run(input) {
+    return createReactStrategy({ store: new InMemoryOpsStore(primarySeed) }).run(input);
+  },
+};

@@ -1,0 +1,391 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { AIMessageChunk } from "@langchain/core/messages";
+import {
+  FakeListChatModel,
+  FakeStreamingChatModel,
+} from "@langchain/core/utils/testing";
+import { z } from "zod";
+import { InMemoryOpsStore } from "../models/in-memory-ops-store.ts";
+import { primarySeed } from "../services/seed-data.ts";
+import { createPlanAndExecuteStrategy } from "./plan-and-execute.ts";
+import { createReactStrategy } from "./react.ts";
+import { invokeStructuredOutput } from "./structured-output.ts";
+
+const listCall = JSON.stringify({
+  tool: "list_alerts",
+  args: { status: "all" },
+});
+
+const openCall = JSON.stringify({
+  tool: "open_incident",
+  args: { title: "Payment latency", service: "payments", severity: "high" },
+});
+
+function replan(
+  decision: "follow" | "adjust" | "end",
+  remainingSteps: string[] = [],
+  answer = "",
+) {
+  return JSON.stringify({ decision, remainingSteps, answer });
+}
+
+class CapturingFakeChatModel extends FakeListChatModel {
+  constructor(
+    params: ConstructorParameters<typeof FakeListChatModel>[0],
+    readonly prompts: string[] = [],
+  ) {
+    super(params);
+  }
+
+  override bindTools(
+    tools: Parameters<FakeListChatModel["bindTools"]>[0],
+  ): ReturnType<FakeListChatModel["bindTools"]> {
+    void tools;
+    const bound = new CapturingFakeChatModel(
+      { responses: this.responses },
+      this.prompts,
+    );
+    bound.i = this.i;
+    return bound;
+  }
+
+  override _streamResponseChunks(
+    ...args: Parameters<FakeListChatModel["_streamResponseChunks"]>
+  ): ReturnType<FakeListChatModel["_streamResponseChunks"]> {
+    const [messages] = args;
+    this.prompts.push(
+      JSON.stringify(messages.map((message) => message.content)) ?? "",
+    );
+    return super._streamResponseChunks(...args);
+  }
+
+  override _generate(
+    ...args: Parameters<FakeListChatModel["_generate"]>
+  ): ReturnType<FakeListChatModel["_generate"]> {
+    const [messages] = args;
+    this.prompts.push(
+      JSON.stringify(messages.map((message) => message.content)) ?? "",
+    );
+    return super._generate(...args);
+  }
+}
+
+test("ReAct runs with an injected model and reports answer and model calls", async () => {
+  const model = new FakeListChatModel({ responses: ["There are three firing alerts."] });
+  const strategy = createReactStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+  });
+
+  const result = await strategy.run({ input: "How many alerts are firing?", maxIterations: 1 });
+
+  assert.equal(result.answer, "There are three firing alerts.");
+  assert.equal(result.metrics.llmCalls, 1);
+  assert.ok(result.metrics.latencyMs >= 0);
+  assert.equal(result.trace.at(-1)?.type, "answer");
+});
+
+test("ReAct adds answer organization guidance only for structured responses", async () => {
+  const structuredModel = new CapturingFakeChatModel({
+    responses: ["There are three firing alerts."],
+  });
+  const structuredResult = await createReactStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => structuredModel,
+  }).run({
+    input: "Summarize firing alerts.",
+    maxIterations: 1,
+    responseStyle: "structured",
+  });
+
+  const plainModel = new CapturingFakeChatModel({
+    responses: ["There are three firing alerts."],
+  });
+  await createReactStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => plainModel,
+  }).run({ input: "Summarize firing alerts.", maxIterations: 1 });
+
+  assert.equal(structuredResult.answer, "There are three firing alerts.");
+  assert.match(structuredModel.prompts.join("\n"), /main conclusion/i);
+  assert.doesNotMatch(plainModel.prompts.join("\n"), /main conclusion/i);
+});
+
+test("Plan-and-Execute adds answer organization guidance only to its final response", async () => {
+  const model = new CapturingFakeChatModel({
+    responses: [
+      JSON.stringify({ steps: ["List firing alerts."] }),
+      listCall,
+      replan("end", [], "There are three firing alerts."),
+    ],
+  });
+  const result = await createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+  }).run({
+    input: "Summarize firing alerts.",
+    maxIterations: 2,
+    responseStyle: "structured",
+  });
+
+  assert.equal(result.answer, "There are three firing alerts.");
+  assert.doesNotMatch(model.prompts[0] ?? "", /main conclusion/i);
+  assert.doesNotMatch(model.prompts[1] ?? "", /main conclusion/i);
+  assert.match(model.prompts[2] ?? "", /main conclusion/i);
+});
+
+test("ReAct iteration limit prevents excess operational tool calls", async () => {
+  const model = new FakeStreamingChatModel({
+    chunks: [
+      new AIMessageChunk({
+        content: "",
+        tool_calls: [
+          {
+            name: "open_incident",
+            args: { title: "Repeated issue", service: "payments", severity: "high" },
+            id: "call-open",
+          },
+        ],
+      }),
+    ],
+  });
+  const store = new InMemoryOpsStore(primarySeed);
+  const strategy = createReactStrategy({
+    store,
+    modelFactory: () => model,
+  });
+
+  const result = await strategy.run({ input: "Open an incident.", maxIterations: 1 });
+
+  assert.equal((await store.listIncidents()).length, 1);
+  assert.ok(result.answer.toLowerCase().includes("limit"));
+  assert.ok(result.metrics.llmCalls <= 2);
+});
+
+test("Plan-and-Execute follows steps and ends when the replanner chooses end", async () => {
+  const model = new FakeListChatModel({
+    responses: [
+      JSON.stringify({ steps: ["Check existing alerts.", "Open a Payments incident."] }),
+      listCall,
+      replan("follow", ["Open a Payments incident."]),
+      openCall,
+      replan("end", [], "The incident is open and the alert state was checked."),
+    ],
+  });
+  const store = new InMemoryOpsStore(primarySeed);
+  const strategy = createPlanAndExecuteStrategy({
+    store,
+    modelFactory: () => model,
+  });
+
+  const result = await strategy.run({ input: "Investigate payment latency.", maxIterations: 8 });
+
+  assert.equal((await store.listIncidents()).length, 1);
+  assert.equal(result.trace.filter((event) => event.type === "action").length, 2);
+  assert.equal(result.metrics.llmCalls, 5);
+  assert.equal(result.answer, "The incident is open and the alert state was checked.");
+  assert.deepEqual(
+    result.trace
+      .filter((event) => event.type === "critique" && event.source === "replanner")
+      .map((event) => event.decision),
+    ["follow", "end"],
+  );
+});
+
+test("Plan-and-Execute lets the replanner adjust the remaining plan", async () => {
+  const model = new FakeListChatModel({
+    responses: [
+      JSON.stringify({ steps: ["Check alerts before acting."] }),
+      listCall,
+      replan("adjust", ["Create an incident for Payments."]),
+      openCall,
+      replan("end", [], "Created the incident after checking alerts."),
+    ],
+  });
+  const store = new InMemoryOpsStore(primarySeed);
+  const strategy = createPlanAndExecuteStrategy({
+    store,
+    modelFactory: () => model,
+  });
+
+  const result = await strategy.run({ input: "Check payment alerts and create an incident.", maxIterations: 8 });
+
+  assert.equal((await store.listIncidents()).length, 1);
+  assert.equal(result.trace.filter((event) => event.type === "action").length, 2);
+  assert.equal(result.metrics.llmCalls, 5);
+  const critiques = result.trace.filter(
+    (event) => event.type === "critique" && event.source === "replanner",
+  );
+  assert.equal(critiques[0]?.decision, "adjust");
+  assert.equal(critiques[0]?.remainingSteps[0], "Create an incident for Payments.");
+});
+
+test("Plan-and-Execute stops after the configured iteration limit", async () => {
+  const model = new FakeListChatModel({
+    responses: [
+      JSON.stringify({ steps: ["First step.", "Second step."] }),
+      listCall,
+      replan("follow", ["Second step."]),
+    ],
+  });
+  const store = new InMemoryOpsStore(primarySeed);
+  const strategy = createPlanAndExecuteStrategy({
+    store,
+    modelFactory: () => model,
+  });
+
+  const result = await strategy.run({ input: "Check alerts.", maxIterations: 1 });
+
+  assert.equal(result.trace.filter((event) => event.type === "action").length, 1);
+  assert.equal(result.metrics.llmCalls, 3);
+  assert.match(result.answer, /iteration limit/i);
+});
+
+test("Plan-and-Execute retries an empty structured response once and counts both calls", async () => {
+  const model = new FakeListChatModel({
+    responses: ["", JSON.stringify({ steps: [] })],
+  });
+  const strategy = createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+  });
+
+  const result = await strategy.run({ input: "No action needed.", maxIterations: 8 });
+
+  assert.equal(result.metrics.llmCalls, 2);
+  assert.deepEqual(result.trace[0], { type: "plan", steps: [] });
+  assert.equal(result.answer, "No operational steps were needed.");
+});
+
+test("Plan-and-Execute skips replanner calls when disabled", async () => {
+  const model = new FakeListChatModel({
+    responses: [
+      JSON.stringify({ steps: ["Check firing alerts.", "Check resolved alerts."] }),
+      listCall,
+      JSON.stringify({ tool: "list_alerts", args: { status: "resolved" } }),
+    ],
+  });
+  const strategy = createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+    enableReplanner: false,
+  });
+
+  const result = await strategy.run({
+    input: "Check firing and resolved alerts.",
+    maxIterations: 4,
+  });
+
+  assert.equal(result.metrics.llmCalls, 3);
+  assert.equal(result.trace.filter((event) => event.type === "critique").length, 0);
+  assert.equal(result.trace.filter((event) => event.type === "action").length, 2);
+});
+
+test("shared structured output retries JSON mode and counts both model calls", async () => {
+  const model = new FakeListChatModel({
+    responses: ["", JSON.stringify({ value: "recovered" })],
+  });
+  const schema = z.object({ value: z.string() });
+
+  const result = await invokeStructuredOutput(
+    model,
+    schema,
+    [{ role: "user", content: "Return a value." }],
+    "Reflection critic",
+  );
+
+  assert.deepEqual(result.output, { value: "recovered" });
+  assert.equal(result.llmCalls, 2);
+});
+
+test("shared structured output reports its stage when both formats fail", async () => {
+  const model = new FakeListChatModel({ responses: ["", ""] });
+  const schema = z.object({ value: z.string() });
+
+  await assert.rejects(
+    invokeStructuredOutput(
+      model,
+      schema,
+      [{ role: "user", content: "Return a value." }],
+      "Reflection critic",
+    ),
+    /Reflection critic.*structured output/i,
+  );
+});
+
+test("Plan-and-Execute identifies the failed stage after both structured formats fail", async () => {
+  const model = new FakeListChatModel({
+    responses: [
+      JSON.stringify({ steps: ["Open an incident for Payments."] }),
+      "",
+      "",
+    ],
+  });
+  const store = new InMemoryOpsStore(primarySeed);
+  const strategy = createPlanAndExecuteStrategy({
+    store,
+    modelFactory: () => model,
+  });
+
+  await assert.rejects(
+    strategy.run({ input: "Open an incident.", maxIterations: 8 }),
+    /executor.*structured output/i,
+  );
+  assert.deepEqual(await store.listIncidents(), []);
+});
+
+test("Plan-and-Execute rejects sev2 instead of mapping it to an accepted severity", async () => {
+  const model = new FakeListChatModel({
+    responses: [
+      JSON.stringify({ steps: ["Open a Catalog incident with sev2 severity."] }),
+      JSON.stringify({
+        tool: "open_incident",
+        args: {
+          title: "Catalog alert",
+          service: "catalog",
+          severity: "high",
+        },
+      }),
+      replan("end", [], "Incident opened."),
+    ],
+  });
+  const store = new InMemoryOpsStore(primarySeed);
+  const strategy = createPlanAndExecuteStrategy({
+    store,
+    modelFactory: () => model,
+  });
+
+  await assert.rejects(
+    strategy.run({
+      input: "Open an incident for Catalog with sev2 severity.",
+      maxIterations: 8,
+    }),
+    /sev2.*unsupported/i,
+  );
+  assert.deepEqual(await store.listIncidents(), []);
+});
+
+test("Plan-and-Execute never executes more than eight steps total", async () => {
+  const steps = Array.from({ length: 8 }, (_, index) => `Check alerts, step ${index + 1}.`);
+  const responses = [JSON.stringify({ steps })];
+  for (let index = 0; index < steps.length; index += 1) {
+    responses.push(listCall);
+    responses.push(
+      index === steps.length - 1
+        ? replan("adjust", ["A ninth step must not execute."])
+        : replan("follow"),
+    );
+  }
+  const model = new FakeListChatModel({ responses });
+  const strategy = createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+  });
+
+  const result = await strategy.run({ input: "Inspect firing alerts.", maxIterations: 20 });
+
+  assert.equal(result.trace.filter((event) => event.type === "action").length, 8);
+  assert.equal(result.metrics.llmCalls, 17);
+  assert.match(result.answer, /eight-step limit/i);
+});
