@@ -6,6 +6,7 @@ import { createReactStrategy } from "./agents/react.ts";
 import type { ReasoningStrategy } from "./agents/types.ts";
 import { InMemoryOpsStore } from "./models/in-memory-ops-store.ts";
 import type { AlertRecord, IncidentRecord, OpsStore } from "./models/ops-store.ts";
+import type { FetchLike } from "./services/provider-status.ts";
 import { primarySeed } from "./services/seed-data.ts";
 
 export const benchmarkScenarioIds = ["C1", "C2", "C3"] as const;
@@ -45,15 +46,23 @@ const strategies: readonly BenchmarkStrategyName[] = [
   "plan-and-execute",
 ];
 
+/**
+ * Benchmarks never reach provider status pages: a real outage would make runs non-reproducible.
+ * check_provider_status still runs and reports an honest "status indisponível" observation.
+ */
+export const offlineFetch: FetchLike = async () => {
+  throw new Error("network disabled in benchmark");
+};
+
 function defaultStrategyFactory(
   name: BenchmarkStrategyName,
   store: OpsStore,
   enableReplanner: boolean,
 ): ReasoningStrategy {
   if (name === "react") {
-    return createReactStrategy({ store });
+    return createReactStrategy({ store, fetch: offlineFetch });
   }
-  return createPlanAndExecuteStrategy({ store, enableReplanner });
+  return createPlanAndExecuteStrategy({ store, enableReplanner, fetch: offlineFetch });
 }
 
 function scenarioRequest(

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { OpsStore } from "./models/ops-store.ts";
+import { createProviderStatusChecker } from "./services/provider-status.ts";
 import {
   formatBenchmarkTable,
+  offlineFetch,
   parseBenchArgs,
   runBenchmark,
   type BenchmarkRow,
@@ -273,4 +275,13 @@ test("a strategy error is an incorrect row and does not stop remaining runs", as
   assert.equal(rows[0]?.acerto, false);
   assert.equal(rows[0]?.llCalls, null);
   assert.equal(rows[1]?.acerto, true);
+});
+
+test("benchmark provider status checks stay offline and report an honest observation", async () => {
+  const result = await createProviderStatusChecker({ fetch: offlineFetch }).check("github");
+
+  assert.match(
+    result,
+    /^github: status indisponível — falha de rede: network disabled in benchmark \(2 tentativas\)\. /,
+  );
 });
