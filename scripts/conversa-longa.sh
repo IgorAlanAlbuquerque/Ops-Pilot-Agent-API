@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # 30 turnos de plantão no mesmo conversationId via POST /chat.
 # Turno 3 planta a decisão "o freeze de deploys termina dia 15".
-# Imprime promptTokens real (metrics) e ctx (contextBreakdown.total, estimado) por turno;
-# estima req/res local (~floor chars/4).
+# Imprime promptTokens real (metrics), ctx (contextBreakdown.total, estimado) e cut
+# (contextTrim: mensagens/memórias cortadas e resumo encurtado) por turno; estima req/res
+# local (~floor chars/4).
+# Tetos por seção (feature 014) via env, opcionais: CONTEXT_BUDGET_SUMMARY (200),
+# CONTEXT_BUDGET_WINDOW (1200), CONTEXT_BUDGET_MEMORIES (300). Baixe-os ao iniciar o servidor
+# (npm run dev) para ver o corte em ação.
 set -euo pipefail
 # Locale UTF-8 para o texto impresso; a contagem de caracteres é feita pelo jq (estimate_tokens).
 export LC_ALL="${LC_ALL:-C.UTF-8}"
@@ -102,8 +106,9 @@ for i in "${!MESSAGES[@]}"; do
   TOTAL_TOKENS=$((TOTAL_TOKENS + turn_tokens))
   prompt_tokens=$(echo "$response" | jq -r '.metrics.promptTokens // "n/a"')
   context_tokens=$(echo "$response" | jq -r '.metrics.contextBreakdown.total // "n/a"')
+  cut=$(echo "$response" | jq -r '.metrics.contextTrim | "h=\(.historyMessagesDropped) m=\(.memoriesDropped) s=\(.summaryTruncated)" // "n/a"')
 
-  printf 'turno %02d | conversationId=%s | promptTokens=%s | ctx≈%s | req≈%d tok | res≈%d tok | total_turno≈%d | recalled=%s | hist=%s\n' \
+  printf 'turno %02d | conversationId=%s | promptTokens=%s | ctx≈%s | req≈%d tok | res≈%d tok | total_turno≈%d | recalled=%s | hist=%s | cut %s\n' \
     "$turn" \
     "$CONVERSATION_ID" \
     "$prompt_tokens" \
@@ -112,7 +117,8 @@ for i in "${!MESSAGES[@]}"; do
     "$res_tokens" \
     "$turn_tokens" \
     "$(echo "$response" | jq -r '.metrics.recalledMemories // 0')" \
-    "$(echo "$response" | jq -r '.metrics.historyMessages // 0')"
+    "$(echo "$response" | jq -r '.metrics.historyMessages // 0')" \
+    "$cut"
 
   if [[ "$turn" -eq 3 ]]; then
     echo "  → plantado: o freeze de deploys termina dia 15"
