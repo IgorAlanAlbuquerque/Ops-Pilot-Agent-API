@@ -80,6 +80,10 @@ export type ReasoningTraceEvent = TraceEvent;
 export interface ReasoningMetrics {
   llmCalls: number;
   latencyMs: number;
+  /** Real prompt tokens of the run's first model call; null when the provider reported none. */
+  promptTokens?: number | null;
+  /** chars/4 estimate of the first call's fixed parts (feature 012). */
+  firstCallEstimate?: { instructions: number; tools: number };
 }
 
 export interface ReasoningResult {

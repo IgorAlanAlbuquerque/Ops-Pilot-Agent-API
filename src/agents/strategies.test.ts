@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AIMessageChunk } from "@langchain/core/messages";
+import { BaseChatModel } from "@langchain/core/language_models/chat_models";
+import { AIMessage, AIMessageChunk, type BaseMessage } from "@langchain/core/messages";
+import type { ChatResult } from "@langchain/core/outputs";
 import {
   FakeListChatModel,
   FakeStreamingChatModel,
@@ -9,7 +11,10 @@ import { tool } from "@langchain/core/tools";
 import { z } from "zod";
 import { InMemoryOpsStore } from "../models/in-memory-ops-store.ts";
 import { primarySeed } from "../services/seed-data.ts";
-import { createPlanAndExecuteStrategy } from "./plan-and-execute.ts";
+import { estimateTokens, estimateToolDefinitions } from "../context/tokens.ts";
+import { STRUCTURED_ANSWER_STYLE } from "./answer-style.ts";
+import { createPlanAndExecuteStrategy, planSchema, plannerInstructionsFor } from "./plan-and-execute.ts";
+import { createOpsTools } from "./tools.ts";
 import { createReactStrategy } from "./react.ts";
 import { invokeStructuredOutput } from "./structured-output.ts";
 
@@ -532,4 +537,191 @@ test("Plan-and-Execute keeps its tool set closed when no extra tools are given",
   });
 
   await assert.rejects(strategy.run({ input: "echo x", maxIterations: 2 }));
+});
+
+// --- 012: real prompt usage of the first model call -------------------------------------------
+
+function usage(inputTokens: number) {
+  return { input_tokens: inputTokens, output_tokens: 1, total_tokens: inputTokens + 1 };
+}
+
+/** Replays queued AIMessages (with tool calls and usage) through the normal _generate path. */
+class ScriptedUsageModel extends BaseChatModel {
+  constructor(private readonly queue: AIMessage[]) {
+    super({});
+  }
+
+  _llmType(): string {
+    return "scripted-usage";
+  }
+
+  override bindTools(): this {
+    return this;
+  }
+
+  async _generate(_messages: BaseMessage[]): Promise<ChatResult> {
+    const message = this.queue.shift();
+    if (!message) {
+      throw new Error("ScriptedUsageModel ran out of responses.");
+    }
+    return { generations: [{ text: String(message.content), message }] };
+  }
+}
+
+/** FakeListChatModel whose n-th call reports the n-th usage (undefined = no usage). */
+class UsageFakeListChatModel extends FakeListChatModel {
+  constructor(
+    params: ConstructorParameters<typeof FakeListChatModel>[0],
+    private readonly usages: (number | undefined)[],
+  ) {
+    super(params);
+  }
+
+  override async _generate(
+    ...args: Parameters<FakeListChatModel["_generate"]>
+  ): Promise<ChatResult> {
+    const result = await super._generate(...args);
+    const inputTokens = this.usages.shift();
+    const message = result.generations[0]?.message as AIMessage | undefined;
+    if (message && inputTokens !== undefined) {
+      message.usage_metadata = usage(inputTokens);
+    }
+    return result;
+  }
+}
+
+test("ReAct reports the prompt tokens of its first model call only", async () => {
+  const model = new ScriptedUsageModel([
+    new AIMessage({
+      content: "",
+      tool_calls: [{ id: "call-1", name: "list_alerts", args: { status: "all" } }],
+      usage_metadata: usage(111),
+    }),
+    new AIMessage({ content: "Three alerts are firing.", usage_metadata: usage(222) }),
+  ]);
+  const strategy = createReactStrategy({ store: new InMemoryOpsStore(primarySeed), modelFactory: () => model });
+
+  const result = await strategy.run({ input: "Which alerts are firing?", maxIterations: 3 });
+
+  assert.equal(result.metrics.promptTokens, 111);
+  assert.equal(result.metrics.llmCalls, 2);
+});
+
+test("ReAct reports null prompt tokens when the provider reports no usage", async () => {
+  const model = new ScriptedUsageModel([new AIMessage({ content: "Nothing to do." })]);
+  const strategy = createReactStrategy({ store: new InMemoryOpsStore(primarySeed), modelFactory: () => model });
+
+  const result = await strategy.run({ input: "hello", maxIterations: 2 });
+
+  assert.equal(result.metrics.promptTokens, null);
+  assert.equal(result.metrics.llmCalls, 1);
+});
+
+test("ReAct stays null when only a later call reports usage", async () => {
+  const model = new ScriptedUsageModel([
+    new AIMessage({
+      content: "",
+      tool_calls: [{ id: "call-1", name: "list_alerts", args: { status: "all" } }],
+    }),
+    new AIMessage({ content: "Done.", usage_metadata: usage(222) }),
+  ]);
+  const strategy = createReactStrategy({ store: new InMemoryOpsStore(primarySeed), modelFactory: () => model });
+
+  const result = await strategy.run({ input: "Which alerts are firing?", maxIterations: 3 });
+
+  assert.equal(result.metrics.promptTokens, null);
+});
+
+test("Plan-and-Execute reports the planner's prompt tokens, not the executor's or replanner's", async () => {
+  const model = new UsageFakeListChatModel(
+    {
+      responses: [
+        JSON.stringify({ steps: ["Check existing alerts."] }),
+        listCall,
+        replan("end", [], "Alerts were checked."),
+      ],
+    },
+    [50, 60, 70],
+  );
+  const strategy = createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+  });
+
+  const result = await strategy.run({ input: "Check alerts.", maxIterations: 4 });
+
+  assert.equal(result.metrics.promptTokens, 50);
+  assert.equal(result.metrics.llmCalls, 3);
+});
+
+test("Plan-and-Execute reports null when the planner call has no usage", async () => {
+  const model = new UsageFakeListChatModel(
+    {
+      responses: [
+        JSON.stringify({ steps: ["Check existing alerts."] }),
+        listCall,
+        replan("end", [], "Alerts were checked."),
+      ],
+    },
+    [undefined, 60, 70],
+  );
+  const strategy = createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+  });
+
+  const result = await strategy.run({ input: "Check alerts.", maxIterations: 4 });
+
+  assert.equal(result.metrics.promptTokens, null);
+});
+
+// --- 012: chars/4 estimate of the first call's fixed parts ------------------------------------
+
+test("ReAct estimates its structured-style instructions and every tool definition it offers", async () => {
+  const store = new InMemoryOpsStore(primarySeed);
+  const baseTools = Object.values(createOpsTools(store));
+
+  const plain = await createReactStrategy({
+    store,
+    modelFactory: () => new FakeListChatModel({ responses: ["ok"] }),
+  }).run({ input: "hello", maxIterations: 2, responseStyle: "structured" });
+  assert.deepEqual(plain.metrics.firstCallEstimate, {
+    instructions: estimateTokens(STRUCTURED_ANSWER_STYLE),
+    tools: estimateToolDefinitions(baseTools),
+  });
+
+  const extra = echoExtraTool();
+  const withExtra = await createReactStrategy({
+    store,
+    modelFactory: () => new FakeListChatModel({ responses: ["ok"] }),
+  }).run({ input: "hello", maxIterations: 2 }, { extraTools: [extra] });
+  assert.equal(withExtra.metrics.firstCallEstimate?.instructions, 0);
+  assert.equal(withExtra.metrics.firstCallEstimate?.tools, estimateToolDefinitions([...baseTools, extra]));
+  assert.ok(estimateToolDefinitions([...baseTools, extra]) > estimateToolDefinitions(baseTools));
+});
+
+test("Plan-and-Execute estimates the planner's instructions and its plan schema", async () => {
+  const planOnly = () =>
+    new FakeListChatModel({ responses: [JSON.stringify({ steps: [] }), replan("end", [], "Nothing to do.")] });
+  const strategy = createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: planOnly,
+  });
+  const schemaEstimate = estimateTokens(JSON.stringify(z.toJSONSchema(planSchema)));
+
+  const result = await strategy.run({ input: "Check alerts.", maxIterations: 2 });
+  assert.deepEqual(result.metrics.firstCallEstimate, {
+    instructions: estimateTokens(plannerInstructionsFor([])),
+    tools: schemaEstimate,
+  });
+
+  const withExtra = await createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: planOnly,
+  }).run({ input: "Check alerts.", maxIterations: 2 }, { extraTools: [echoExtraTool()] });
+  assert.deepEqual(withExtra.metrics.firstCallEstimate, {
+    instructions: estimateTokens(plannerInstructionsFor(["echo_extra"])),
+    tools: schemaEstimate,
+  });
+  assert.ok(plannerInstructionsFor(["echo_extra"]).includes("echo_extra"));
 });

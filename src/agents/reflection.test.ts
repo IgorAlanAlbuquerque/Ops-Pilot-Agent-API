@@ -284,3 +284,57 @@ test("withReflection forwards the run context unchanged to the inner strategy", 
 
   assert.equal(received[0], context);
 });
+
+// --- 012: first-call token metrics pass through reflection ------------------------------------
+
+function resultWithTokenMetrics(): ReasoningResult {
+  return {
+    ...createResult(),
+    metrics: {
+      llmCalls: 1,
+      latencyMs: 1,
+      promptTokens: 321,
+      firstCallEstimate: { instructions: 5, tools: 7 },
+    },
+  };
+}
+
+test("reflection keeps the base promptTokens and firstCallEstimate when the critic approves", async () => {
+  const model = new FakeListChatModel({
+    responses: [JSON.stringify({ approved: true, feedback: "Supported." })],
+  });
+  const result = await withReflection(createStrategy(resultWithTokenMetrics()), {
+    modelFactory: () => model,
+  }).run({ input: "Summarize Checkout health.", maxIterations: 2 });
+
+  assert.equal(result.metrics.promptTokens, 321);
+  assert.deepEqual(result.metrics.firstCallEstimate, { instructions: 5, tools: 7 });
+  assert.equal(result.metrics.llmCalls, 2);
+});
+
+test("reflection keeps the base token metrics after a regeneration", async () => {
+  const model = new FakeListChatModel({
+    responses: [
+      JSON.stringify({ approved: false, feedback: "Mention the firing alert." }),
+      "Checkout has one firing alert.",
+    ],
+  });
+  const result = await withReflection(createStrategy(resultWithTokenMetrics()), {
+    maxReflections: 1,
+    modelFactory: () => model,
+  }).run({ input: "Summarize Checkout health.", maxIterations: 2 });
+
+  assert.equal(result.answer, "Checkout has one firing alert.");
+  assert.equal(result.metrics.promptTokens, 321);
+  assert.deepEqual(result.metrics.firstCallEstimate, { instructions: 5, tools: 7 });
+  assert.equal(result.metrics.llmCalls, 3);
+});
+
+test("zero reflections keeps the base token metrics", async () => {
+  const result = await withReflection(createStrategy(resultWithTokenMetrics()), {
+    maxReflections: 0,
+  }).run({ input: "Summarize Checkout health.", maxIterations: 2 });
+
+  assert.equal(result.metrics.promptTokens, 321);
+  assert.deepEqual(result.metrics.firstCallEstimate, { instructions: 5, tools: 7 });
+});

@@ -14,6 +14,7 @@ import {
   toTrace,
 } from "./trace.ts";
 import { STRUCTURED_ANSWER_STYLE } from "./answer-style.ts";
+import { estimateTokens, estimateToolDefinitions, FirstCallUsageRecorder } from "../context/tokens.ts";
 import {
   reasoningInputSchema,
   type ReasoningResult,
@@ -69,11 +70,13 @@ export function createReactStrategy(
       let reachedGraphLimit = false;
       let blockedToolCall = false;
       const recursionLimit = Math.min(12, maxIterations * 2 + 1);
+      // Real prompt tokens of the first model call only (feature 012, clarification Q1 → B).
+      const usage = new FirstCallUsageRecorder();
 
       try {
         const stream = await agent.stream(
           { messages: [{ role: "user", content: request }] },
-          { recursionLimit, streamMode: "values" },
+          { recursionLimit, streamMode: "values", callbacks: [usage] },
         );
         for await (const state of stream) {
           lastMessages = state.messages;
@@ -109,6 +112,12 @@ export function createReactStrategy(
         metrics: {
           llmCalls: countAiMessages(lastMessages),
           latencyMs: Date.now() - startedAt,
+          promptTokens: usage.promptTokens,
+          // The fixed parts of the first call: the system prompt and every tool definition offered.
+          firstCallEstimate: {
+            instructions: responseStyle === "structured" ? estimateTokens(STRUCTURED_ANSWER_STYLE) : 0,
+            tools: estimateToolDefinitions(tools),
+          },
         },
       };
       return result;

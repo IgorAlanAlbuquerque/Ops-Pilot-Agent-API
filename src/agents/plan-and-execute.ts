@@ -9,6 +9,12 @@ import { invokeStructuredOutput } from "./structured-output.ts";
 import type { FetchLike } from "../services/provider-status.ts";
 import { createOpsTools, invokeOpsTool } from "./tools.ts";
 import { STRUCTURED_ANSWER_STYLE } from "./answer-style.ts";
+import { estimateTokens, FirstCallUsageRecorder } from "../context/tokens.ts";
+
+/** The plan schema sent as the planner's structured-output function definition. */
+function planSchemaDefinition(): string {
+  return JSON.stringify(z.toJSONSchema(planSchema));
+}
 import {
   reasoningInputSchema,
   type OperationalToolName,
@@ -16,10 +22,18 @@ import {
   type ReasoningTraceEvent,
 } from "./types.ts";
 
-const planSchema = z.object({
+export const planSchema = z.object({
   steps: z.array(z.string().trim().min(1)).max(8)
     .describe("Short, ordered steps that can be executed with the available tools."),
 });
+
+/** Pure: the planner's system prompt (the first call); also estimated in the context breakdown. */
+export function plannerInstructionsFor(extraToolNames: readonly string[]): string {
+  const extraToolSuffix = extraToolNames.length > 0
+    ? `, or one of these additional tools: ${extraToolNames.join(", ")}`
+    : "";
+  return `Create short, ordered operational steps for the request. Each step must be executable using list_alerts, list_incidents, open_incident, resolve_incident, consult_runbook, or check_provider_status (use it when an external provider such as GitHub or Cloudflare may be the cause)${extraToolSuffix}. Return at most eight steps.`;
+}
 
 const BASE_TOOL_NAMES = [
   "list_alerts",
@@ -118,9 +132,7 @@ export function createPlanAndExecuteStrategy(
       // Generic per-run tools: offered to the planner/executor and dispatched by name.
       const extraTools = new Map((context?.extraTools ?? []).map((extra) => [extra.name, extra]));
       const executorSchema = executorSchemaFor([...extraTools.keys()]);
-      const extraToolSuffix = extraTools.size > 0
-        ? `, or one of these additional tools: ${[...extraTools.keys()].join(", ")}`
-        : "";
+      const plannerInstructions = plannerInstructionsFor([...extraTools.keys()]);
       const extraToolHints = [...extraTools.values()].map((extra) => ({
         name: extra.name,
         description: extra.description,
@@ -133,8 +145,7 @@ export function createPlanAndExecuteStrategy(
           [
             {
               role: "system",
-              content:
-                `Create short, ordered operational steps for the request. Each step must be executable using list_alerts, list_incidents, open_incident, resolve_incident, consult_runbook, or check_provider_status (use it when an external provider such as GitHub or Cloudflare may be the cause)${extraToolSuffix}. Return at most eight steps.`,
+              content: plannerInstructions,
             },
             { role: "user", content: state.input },
           ],
@@ -338,6 +349,9 @@ export function createPlanAndExecuteStrategy(
       }
 
       const graph = graphBuilder.addEdge("finish", END).compile();
+      // Real prompt tokens of the first model call (the planner). LangGraph propagates these
+      // callbacks to the config-less invokeStructuredOutput calls inside the nodes.
+      const usage = new FirstCallUsageRecorder();
 
       const state = await graph.invoke(
         {
@@ -351,7 +365,7 @@ export function createPlanAndExecuteStrategy(
           finished: false,
           limitReached: false,
         },
-        { recursionLimit: 32 },
+        { recursionLimit: 32, callbacks: [usage] },
       );
 
       let answer = state.answer.trim();
@@ -371,6 +385,12 @@ export function createPlanAndExecuteStrategy(
         metrics: {
           llmCalls: state.llmCalls,
           latencyMs: Date.now() - startedAt,
+          promptTokens: usage.promptTokens,
+          // The first call is the planner: its system prompt plus the plan-schema definition.
+          firstCallEstimate: {
+            instructions: estimateTokens(plannerInstructions),
+            tools: estimateTokens(planSchemaDefinition()),
+          },
         },
       };
     },

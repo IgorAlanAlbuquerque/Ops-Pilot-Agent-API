@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { RecalledMemory } from "../memory/memory-store.ts";
-import { composeInputWithMemories, withRecalledMemories } from "./memory-context.ts";
+import { composeInputWithMemories, formatMemoriesBlock, withRecalledMemories } from "./memory-context.ts";
 import type { ReasoningInput, ReasoningRunContext, ReasoningStrategy } from "./types.ts";
 
 function recalled(id: string, fact: string, score = 0.5): RecalledMemory {
@@ -40,4 +40,16 @@ test("withRecalledMemories forwards the composed input and the same context obje
     "Memórias do usuário (fatos duradouros; para esquecer use forget_preference com o texto do fato):\n- F1\n\nX",
   );
   assert.equal(calls[0]?.input.maxIterations, 4);
+});
+
+// --- 012: the memory block on its own, for the context breakdown -----------------------------
+
+test("formatMemoriesBlock is empty without memories and is exactly the block composed before the input", () => {
+  const memories = [recalled("m1", "F1"), recalled("m2", "F2")];
+  assert.equal(formatMemoriesBlock([]), "");
+  assert.equal(
+    formatMemoriesBlock(memories),
+    "Memórias do usuário (fatos duradouros; para esquecer use forget_preference com o texto do fato):\n- F1\n- F2",
+  );
+  assert.equal(composeInputWithMemories("X", memories), `${formatMemoriesBlock(memories)}\n\nX`);
 });

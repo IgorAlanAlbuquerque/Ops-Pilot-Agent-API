@@ -137,6 +137,9 @@ function finalResult(
     answer,
     trace,
     metrics: {
+      // Keeps the base run's promptTokens and firstCallEstimate: the critic and regeneration
+      // calls come after the first call, so they only add to llmCalls (feature 012, FR-003).
+      ...base.metrics,
       llmCalls: base.metrics.llmCalls + additionalLlmCalls,
       latencyMs: Date.now() - startedAt,
     },
