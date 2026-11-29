@@ -92,6 +92,53 @@ export interface SummarizeTraceEvent {
   content: string;
 }
 
+/**
+ * The three strategy nodes of the production graph (feature 015). These are also the keys used to
+ * select a strategy: `react` and `plan-and-execute` are `StrategyRegistry` keys, and `reflection`
+ * wraps a base strategy with `withReflection`.
+ */
+export type RouteName = "react" | "plan-and-execute" | "reflection";
+
+/** The step of the production graph that produced a trace event (feature 015). */
+export type GraphNodeName = "context" | "router" | RouteName | "response";
+
+/**
+ * Chat-level event (feature 015): the router chose the strategy for this turn. Exactly one per
+ * `/chat` turn, after any `summarize` event and before the strategy's events. It is not a strategy
+ * event, so it stays out of `ReasoningTraceEvent` and the arena/bench/MCP are unaffected.
+ */
+export interface RouteTraceEvent {
+  type: "route";
+  route: RouteName;
+  /** A short justification; the router's, or a fixed override/fallback reason. */
+  reason: string;
+  /** True when the client chose the route (`strategy`/`reflect`); false for the router/fallback. */
+  override: boolean;
+}
+
+/**
+ * A chat-level trace event with the `node` of the step that produced it (feature 015). `/chat`
+ * returns these; strategies keep emitting bare `ReasoningTraceEvent`s, which the graph tags.
+ */
+export type ChatTraceEvent = (
+  | ReasoningTraceEvent
+  | SummarizeTraceEvent
+  | RouteTraceEvent
+) & { node: GraphNodeName };
+
+/**
+ * The resolved choice of strategy for one turn (feature 015): from a client override, the router,
+ * or the fallback. `llmCalls` counts the router's attempted model calls (0 on an override).
+ */
+export interface RouteDecision {
+  route: RouteName;
+  reason: string;
+  override: boolean;
+  /** The base strategy reflection wraps; set only when `route === "reflection"`. */
+  reflectionBase?: "react" | "plan-and-execute";
+  llmCalls: number;
+}
+
 export interface ReasoningMetrics {
   llmCalls: number;
   latencyMs: number;

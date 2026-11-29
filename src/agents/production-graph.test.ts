@@ -1,0 +1,422 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { FakeListChatModel } from "@langchain/core/utils/testing";
+import type { StrategyRegistry } from "./index.ts";
+import {
+  availableRoutes,
+  resolveOverride,
+  runProductionTurn,
+  UnknownStrategyError,
+  type PreparedContext,
+  type ProductionRequest,
+  type ResponseInput,
+} from "./production-graph.ts";
+import type { StrategyRouter } from "./strategy-router.ts";
+import {
+  CLIENT_REFLECTION_REASON,
+  CLIENT_STRATEGY_REASON,
+  NO_ROUTER_REASON,
+} from "./strategy-router.ts";
+import type {
+  ChatTraceEvent,
+  GraphNodeName,
+  ReasoningInput,
+  ReasoningResult,
+  ReasoningRunContext,
+  ReasoningStrategy,
+  RouteName,
+} from "./types.ts";
+
+interface RecordingStrategy extends ReasoningStrategy {
+  inputs: string[];
+  runContexts: Array<ReasoningRunContext | undefined>;
+}
+
+function recordingStrategy(name: string, options: { llmCalls?: number; fail?: boolean } = {}): RecordingStrategy {
+  const inputs: string[] = [];
+  const runContexts: Array<ReasoningRunContext | undefined> = [];
+  return {
+    name,
+    inputs,
+    runContexts,
+    async run(input: ReasoningInput, context?: ReasoningRunContext): Promise<ReasoningResult> {
+      inputs.push(input.input);
+      runContexts.push(context);
+      if (options.fail) {
+        throw new Error(`${name} failed`);
+      }
+      return {
+        answer: `answer from ${name}`,
+        trace: [{ type: "answer", content: `answer from ${name}` }],
+        metrics: { llmCalls: options.llmCalls ?? 1, latencyMs: 1 },
+      };
+    },
+  };
+}
+
+function registry(names: string[] = ["react", "plan-and-execute"]): StrategyRegistry {
+  return new Map(names.map((name) => [name, recordingStrategy(name)]));
+}
+
+/** A fake router that records its calls and returns a scripted decision. */
+function fakeRouter(decision: { route: RouteName; reason: string; llmCalls: number }): StrategyRouter & {
+  calls: Array<{ message: string; routes: readonly RouteName[] }>;
+} {
+  const calls: Array<{ message: string; routes: readonly RouteName[] }> = [];
+  return {
+    calls,
+    async route(message, routes) {
+      calls.push({ message, routes });
+      return decision;
+    },
+  };
+}
+
+const PROMPT = "ASSEMBLED PROMPT";
+
+function stubContext(events: ChatTraceEvent[] = [], llmCalls = 0): PreparedContext<null> {
+  return { prompt: PROMPT, events, llmCalls, extra: null };
+}
+
+type Captured = ResponseInput<ProductionRequest, null>;
+
+/** Runs a turn, capturing the response input; `response` returns the input so tests can inspect it. */
+async function runTurn(options: {
+  strategies?: StrategyRegistry;
+  router?: StrategyRouter;
+  reflectionOptions?: { maxReflections?: number; modelFactory?: () => FakeListChatModel };
+  context?: () => Promise<PreparedContext<null>>;
+  request: ProductionRequest;
+  signal?: AbortSignal;
+}): Promise<{ captured: Captured | undefined; result: Captured }> {
+  let captured: Captured | undefined;
+  const result = await runProductionTurn<ProductionRequest, Captured, null>(
+    {
+      strategies: options.strategies ?? registry(),
+      router: options.router,
+      reflectionOptions: options.reflectionOptions,
+      context: options.context ?? (async () => stubContext()),
+      response: async (input) => {
+        captured = input;
+        return input;
+      },
+    },
+    options.request,
+    { signal: options.signal },
+  );
+  return { captured, result };
+}
+
+function approvingReflection() {
+  return {
+    maxReflections: 1,
+    modelFactory: () =>
+      new FakeListChatModel({ responses: [JSON.stringify({ approved: true, feedback: "" })] }),
+  };
+}
+
+// --- availableRoutes ------------------------------------------------------------------
+
+test("availableRoutes offers react, plan-and-execute and reflection for the full registry", () => {
+  assert.deepEqual(availableRoutes(registry()), ["react", "plan-and-execute", "reflection"]);
+});
+
+test("availableRoutes offers reflection only when react is registered", () => {
+  assert.deepEqual(availableRoutes(registry(["react"])), ["react", "reflection"]);
+  assert.deepEqual(availableRoutes(registry(["plan-and-execute"])), ["plan-and-execute"]);
+});
+
+// --- US1: routing ---------------------------------------------------------------------
+
+for (const route of ["react", "plan-and-execute"] as const) {
+  test(`routed to ${route}, only that strategy runs and receives the built prompt`, async () => {
+    const strategies = registry();
+    const router = fakeRouter({ route, reason: "because", llmCalls: 1 });
+    const { captured } = await runTurn({
+      strategies,
+      router,
+      request: { message: "hi", reflect: false },
+    });
+
+    const ran = strategies.get(route) as RecordingStrategy;
+    const idle = strategies.get(route === "react" ? "plan-and-execute" : "react") as RecordingStrategy;
+    assert.deepEqual(ran.inputs, [PROMPT]);
+    assert.deepEqual(idle.inputs, []);
+    assert.equal(captured?.decision.route, route);
+    assert.equal(captured?.decision.override, false);
+    assert.equal(captured?.outcome.answer, `answer from ${route}`);
+  });
+}
+
+test("routed to reflection, the base strategy runs wrapped and events are tagged reflection", async () => {
+  const strategies = registry();
+  const router = fakeRouter({ route: "reflection", reason: "needs checking", llmCalls: 1 });
+  const { captured } = await runTurn({
+    strategies,
+    router,
+    reflectionOptions: approvingReflection(),
+    request: { message: "hi", reflect: false },
+  });
+
+  assert.deepEqual((strategies.get("react") as RecordingStrategy).inputs, [PROMPT]);
+  assert.equal(captured?.decision.route, "reflection");
+  assert.equal(captured?.decision.reflectionBase, "react");
+  for (const event of captured?.trace ?? []) {
+    if (event.type !== "route") {
+      assert.equal(event.node, "reflection");
+    }
+  }
+});
+
+test("the router is called with the message and the available routes", async () => {
+  const strategies = registry();
+  const router = fakeRouter({ route: "react", reason: "r", llmCalls: 1 });
+  await runTurn({ strategies, router, request: { message: "the message", reflect: false } });
+  assert.deepEqual(router.calls, [
+    { message: "the message", routes: ["react", "plan-and-execute", "reflection"] },
+  ]);
+});
+
+test("the route event carries the router's reason and override false", async () => {
+  const router = fakeRouter({ route: "plan-and-execute", reason: "multi-step", llmCalls: 1 });
+  const { captured } = await runTurn({ router, request: { message: "hi", reflect: false } });
+  const routeEvents = (captured?.trace ?? []).filter((event) => event.type === "route");
+  assert.equal(routeEvents.length, 1);
+  assert.deepEqual(routeEvents[0], {
+    type: "route",
+    node: "router",
+    route: "plan-and-execute",
+    reason: "multi-step",
+    override: false,
+  });
+});
+
+test("with no router the turn routes to react with NO_ROUTER_REASON", async () => {
+  const { captured } = await runTurn({ request: { message: "hi", reflect: false } });
+  assert.equal(captured?.decision.route, "react");
+  assert.equal(captured?.decision.override, false);
+  const routeEvent = (captured?.trace ?? []).find((event) => event.type === "route");
+  assert.equal(routeEvent?.type === "route" ? routeEvent.reason : "", NO_ROUTER_REASON);
+});
+
+// --- US2: one flow, node by node ------------------------------------------------------
+
+const KNOWN_NODES: GraphNodeName[] = ["context", "router", "react", "plan-and-execute", "reflection", "response"];
+
+test("the trace order is summarize(context) then route(router) then strategy events", async () => {
+  const summarize: ChatTraceEvent = {
+    type: "summarize",
+    node: "context",
+    coveredMessages: 8,
+    summarizedMessages: 8,
+    content: "resumo",
+  };
+  const router = fakeRouter({ route: "react", reason: "r", llmCalls: 1 });
+  const { captured } = await runTurn({
+    router,
+    context: async () => stubContext([summarize], 1),
+    request: { message: "hi", reflect: false },
+  });
+
+  const trace = captured?.trace ?? [];
+  assert.equal(trace[0]?.type, "summarize");
+  assert.equal(trace[0]?.node, "context");
+  assert.equal(trace[1]?.type, "route");
+  assert.equal(trace[1]?.node, "router");
+  assert.equal(trace[2]?.type, "answer");
+  assert.equal(trace[2]?.node, "react");
+  assert.equal(trace.filter((event) => event.type === "route").length, 1);
+});
+
+test("every trace event has a known node", async () => {
+  const router = fakeRouter({ route: "react", reason: "r", llmCalls: 1 });
+  const { captured } = await runTurn({ router, request: { message: "hi", reflect: false } });
+  for (const event of captured?.trace ?? []) {
+    assert.ok(KNOWN_NODES.includes(event.node), `unexpected node ${event.node}`);
+  }
+});
+
+test("response receives llmCalls = strategy + context + router", async () => {
+  const strategies = new Map<string, ReasoningStrategy>([
+    ["react", recordingStrategy("react", { llmCalls: 3 })],
+    ["plan-and-execute", recordingStrategy("plan-and-execute")],
+  ]);
+  const router = fakeRouter({ route: "react", reason: "r", llmCalls: 2 });
+  const { captured } = await runTurn({
+    strategies,
+    router,
+    context: async () => stubContext([], 1),
+    request: { message: "hi", reflect: false },
+  });
+  // 3 (strategy) + 1 (context/summarizer) + 2 (router) = 6
+  assert.equal(captured?.llmCalls, 6);
+});
+
+test("a strategy error propagates and response is never called", async () => {
+  const strategies = new Map<string, ReasoningStrategy>([
+    ["react", recordingStrategy("react", { fail: true })],
+    ["plan-and-execute", recordingStrategy("plan-and-execute")],
+  ]);
+  const router = fakeRouter({ route: "react", reason: "r", llmCalls: 1 });
+  let responseCalls = 0;
+  await assert.rejects(
+    runProductionTurn<ProductionRequest, unknown, null>(
+      {
+        strategies,
+        router,
+        context: async () => stubContext(),
+        response: async (input) => {
+          responseCalls += 1;
+          return input;
+        },
+      },
+      { message: "hi", reflect: false },
+      {},
+    ),
+    /react failed/,
+  );
+  assert.equal(responseCalls, 0);
+});
+
+test("an abort during routing stops the graph before response runs", async () => {
+  const controller = new AbortController();
+  let responseCalls = 0;
+  const abortingRouter: StrategyRouter = {
+    async route() {
+      controller.abort(new Error("deadline"));
+      throw new Error("deadline");
+    },
+  };
+  await assert.rejects(
+    runProductionTurn<ProductionRequest, unknown, null>(
+      {
+        strategies: registry(),
+        router: abortingRouter,
+        context: async () => stubContext(),
+        response: async (input) => {
+          responseCalls += 1;
+          return input;
+        },
+      },
+      { message: "hi", reflect: false },
+      { signal: controller.signal },
+    ),
+  );
+  assert.equal(responseCalls, 0);
+});
+
+// --- US3: resolveOverride table (research R5) -----------------------------------------
+
+const ROUTES: RouteName[] = ["react", "plan-and-execute", "reflection"];
+
+test("resolveOverride returns undefined when no strategy and no reflect", () => {
+  assert.equal(resolveOverride({ reflect: false }, ROUTES), undefined);
+});
+
+test("resolveOverride: reflect alone overrides to reflection over react", () => {
+  assert.deepEqual(resolveOverride({ reflect: true }, ROUTES), {
+    route: "reflection",
+    reason: CLIENT_REFLECTION_REASON,
+    override: true,
+    reflectionBase: "react",
+    llmCalls: 0,
+  });
+});
+
+for (const base of ["react", "plan-and-execute"] as const) {
+  test(`resolveOverride: strategy ${base} without reflect`, () => {
+    assert.deepEqual(resolveOverride({ strategy: base, reflect: false }, ROUTES), {
+      route: base,
+      reason: CLIENT_STRATEGY_REASON,
+      override: true,
+      llmCalls: 0,
+    });
+  });
+
+  test(`resolveOverride: strategy ${base} with reflect wraps it`, () => {
+    assert.deepEqual(resolveOverride({ strategy: base, reflect: true }, ROUTES), {
+      route: "reflection",
+      reason: CLIENT_REFLECTION_REASON,
+      override: true,
+      reflectionBase: base,
+      llmCalls: 0,
+    });
+  });
+}
+
+for (const reflect of [false, true]) {
+  test(`resolveOverride: strategy reflection (reflect=${reflect}) is reflection over react`, () => {
+    assert.deepEqual(resolveOverride({ strategy: "reflection", reflect }, ROUTES), {
+      route: "reflection",
+      reason: CLIENT_STRATEGY_REASON,
+      override: true,
+      reflectionBase: "react",
+      llmCalls: 0,
+    });
+  });
+}
+
+test("resolveOverride rejects blank and unknown names", () => {
+  assert.throws(() => resolveOverride({ strategy: "", reflect: false }, ROUTES), UnknownStrategyError);
+  assert.throws(() => resolveOverride({ strategy: "missing", reflect: false }, ROUTES), UnknownStrategyError);
+});
+
+test("resolveOverride rejects a base route that is not available", () => {
+  assert.throws(
+    () => resolveOverride({ strategy: "plan-and-execute", reflect: false }, ["react", "reflection"]),
+    UnknownStrategyError,
+  );
+});
+
+// --- US3: override runs ---------------------------------------------------------------
+
+test("an override makes no router call and tags the route event override:true", async () => {
+  const strategies = registry();
+  const router = fakeRouter({ route: "react", reason: "should not be used", llmCalls: 9 });
+  const { captured } = await runTurn({
+    strategies,
+    router,
+    request: { message: "hi", strategy: "plan-and-execute", reflect: false },
+  });
+
+  assert.deepEqual(router.calls, []);
+  assert.equal(captured?.decision.route, "plan-and-execute");
+  assert.equal(captured?.decision.override, true);
+  const routeEvent = (captured?.trace ?? []).find((event) => event.type === "route");
+  assert.equal(routeEvent?.type === "route" ? routeEvent.override : null, true);
+  // The router adds nothing to llmCalls on an override (0), only the strategy's 1.
+  assert.equal(captured?.llmCalls, 1);
+});
+
+test("reflect over plan-and-execute runs the plan-and-execute strategy wrapped", async () => {
+  const strategies = registry();
+  const { captured } = await runTurn({
+    strategies,
+    reflectionOptions: approvingReflection(),
+    request: { message: "hi", strategy: "plan-and-execute", reflect: true },
+  });
+  assert.deepEqual((strategies.get("plan-and-execute") as RecordingStrategy).inputs, [PROMPT]);
+  assert.deepEqual((strategies.get("react") as RecordingStrategy).inputs, []);
+  assert.equal(captured?.decision.route, "reflection");
+  assert.equal(captured?.decision.reflectionBase, "plan-and-execute");
+});
+
+test("an unknown strategy throws before the context node runs", async () => {
+  let contextCalls = 0;
+  await assert.rejects(
+    runProductionTurn<ProductionRequest, unknown, null>(
+      {
+        strategies: registry(),
+        context: async () => {
+          contextCalls += 1;
+          return stubContext();
+        },
+        response: async (input) => input,
+      },
+      { message: "hi", strategy: "missing", reflect: false },
+      {},
+    ),
+    UnknownStrategyError,
+  );
+  assert.equal(contextCalls, 0);
+});

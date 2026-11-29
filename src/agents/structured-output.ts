@@ -11,7 +11,20 @@ export type StructuredOutputStage =
   | "Plan-and-Execute executor"
   | "Plan-and-Execute replanner"
   | "Reflection critic"
-  | "Learning reflector";
+  | "Learning reflector"
+  | "Strategy router";
+
+/**
+ * A structured-output call that could not produce a valid result (feature 015). `llmCalls` is the
+ * number of model calls attempted: 1 when the function-calling call failed with a non-parse error,
+ * 2 when both function-calling and JSON mode were tried. Callers add it to their own `llmCalls`.
+ */
+export class StructuredOutputError extends Error {
+  constructor(message: string, readonly llmCalls: 1 | 2, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "StructuredOutputError";
+  }
+}
 
 function structuredOutput<T extends Record<string, unknown>>(
   model: BaseChatModel,
@@ -48,27 +61,38 @@ export async function invokeStructuredOutput<
   schema: z.ZodType<T>,
   input: BaseLanguageModelInput,
   stage: StructuredOutputStage,
+  options?: { signal?: AbortSignal },
 ): Promise<{ output: T; llmCalls: number }> {
+  const config = options?.signal ? { signal: options.signal } : undefined;
   try {
     return {
-      output: await structuredOutput(model, schema, "functionCalling").invoke(input),
+      output: await structuredOutput(model, schema, "functionCalling").invoke(input, config),
       llmCalls: 1,
     };
   } catch (primaryError) {
+    // An abort is never a parse failure: rethrow it as-is, with no wrapping and no JSON-mode retry
+    // (feature 015), so the caller sees the AbortError and can distinguish it from a model failure.
+    if (options?.signal?.aborted) {
+      throw primaryError;
+    }
     if (!isStructuredOutputParseError(primaryError)) {
-      throw new Error(`${stage} structured-output call failed.`, {
+      throw new StructuredOutputError(`${stage} structured-output call failed.`, 1, {
         cause: primaryError,
       });
     }
 
     try {
       return {
-        output: await structuredOutput(model, schema, "jsonMode").invoke(input),
+        output: await structuredOutput(model, schema, "jsonMode").invoke(input, config),
         llmCalls: 2,
       };
     } catch (fallbackError) {
-      throw new Error(
+      if (options?.signal?.aborted) {
+        throw fallbackError;
+      }
+      throw new StructuredOutputError(
         `${stage} could not produce valid structured output after function-calling and JSON-mode attempts.`,
+        2,
         { cause: new AggregateError([primaryError, fallbackError]) },
       );
     }
