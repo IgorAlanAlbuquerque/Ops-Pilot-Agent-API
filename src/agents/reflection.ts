@@ -151,10 +151,10 @@ export function withReflection(
 
   return {
     name: `reflect:${strategy.name}`,
-    async run(input) {
+    async run(input, context) {
       const request = reasoningInputSchema.parse(input);
       const startedAt = Date.now();
-      const base = await strategy.run(request);
+      const base = await strategy.run(request, context);
       if (maxReflections === 0) {
         return {
           ...base,

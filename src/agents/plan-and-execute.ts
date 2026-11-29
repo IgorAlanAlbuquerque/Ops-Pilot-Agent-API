@@ -11,6 +11,7 @@ import { createOpsTools, invokeOpsTool } from "./tools.ts";
 import { STRUCTURED_ANSWER_STYLE } from "./answer-style.ts";
 import {
   reasoningInputSchema,
+  type OperationalToolName,
   type ReasoningStrategy,
   type ReasoningTraceEvent,
 } from "./types.ts";
@@ -20,17 +21,24 @@ const planSchema = z.object({
     .describe("Short, ordered steps that can be executed with the available tools."),
 });
 
-const executorSchema = z.object({
-  tool: z.enum([
-    "list_alerts",
-    "list_incidents",
-    "open_incident",
-    "resolve_incident",
-    "consult_runbook",
-    "check_provider_status",
-  ]),
-  args: z.record(z.string(), z.unknown()),
-});
+const BASE_TOOL_NAMES = [
+  "list_alerts",
+  "list_incidents",
+  "open_incident",
+  "resolve_incident",
+  "consult_runbook",
+  "check_provider_status",
+] as const satisfies readonly OperationalToolName[];
+
+const executorArgsSchema = z.record(z.string(), z.unknown());
+
+/** Built per run: the base operational tools plus any generic per-run extra tools. */
+function executorSchemaFor(extraToolNames: readonly string[]) {
+  return z.object({
+    tool: z.enum([...BASE_TOOL_NAMES, ...extraToolNames] as [string, ...string[]]),
+    args: executorArgsSchema,
+  });
+}
 
 const replannerSchema = z.object({
   decision: z.enum(["follow", "adjust", "end"]),
@@ -43,7 +51,7 @@ interface PlanOutput extends Record<string, unknown> {
 }
 
 interface ExecutorOutput extends Record<string, unknown> {
-  tool: z.infer<typeof executorSchema>["tool"];
+  tool: string;
   args: Record<string, unknown>;
 }
 
@@ -97,7 +105,7 @@ export function createPlanAndExecuteStrategy(
 ): ReasoningStrategy {
   return {
     name: "plan-and-execute",
-    async run(input) {
+    async run(input, context) {
       const {
         input: request,
         maxIterations,
@@ -107,6 +115,16 @@ export function createPlanAndExecuteStrategy(
       const model = (dependencies.modelFactory ?? createModel)();
       const tools = createOpsTools(dependencies.store, { fetch: dependencies.fetch });
       const enableReplanner = dependencies.enableReplanner ?? true;
+      // Generic per-run tools: offered to the planner/executor and dispatched by name.
+      const extraTools = new Map((context?.extraTools ?? []).map((extra) => [extra.name, extra]));
+      const executorSchema = executorSchemaFor([...extraTools.keys()]);
+      const extraToolSuffix = extraTools.size > 0
+        ? `, or one of these additional tools: ${[...extraTools.keys()].join(", ")}`
+        : "";
+      const extraToolHints = [...extraTools.values()].map((extra) => ({
+        name: extra.name,
+        description: extra.description,
+      }));
 
       const planner = async (state: typeof PlanExecuteState.State) => {
         const result = await invokeStructuredOutput<PlanOutput>(
@@ -116,7 +134,7 @@ export function createPlanAndExecuteStrategy(
             {
               role: "system",
               content:
-                "Create short, ordered operational steps for the request. Each step must be executable using list_alerts, list_incidents, open_incident, resolve_incident, consult_runbook, or check_provider_status (use it when an external provider such as GitHub or Cloudflare may be the cause). Return at most eight steps.",
+                `Create short, ordered operational steps for the request. Each step must be executable using list_alerts, list_incidents, open_incident, resolve_incident, consult_runbook, or check_provider_status (use it when an external provider such as GitHub or Cloudflare may be the cause)${extraToolSuffix}. Return at most eight steps.`,
             },
             { role: "user", content: state.input },
           ],
@@ -172,6 +190,7 @@ export function createPlanAndExecuteStrategy(
                   { name: "resolve_incident", arguments: { id: "existing incident id" } },
                   { name: "consult_runbook", arguments: { service: "existing service id or name" } },
                   { name: "check_provider_status", arguments: { provider: "github|cloudflare" } },
+                  ...extraToolHints,
                 ],
                 currentData: { services, alerts, incidents },
                 completedSteps: state.done,
@@ -180,15 +199,20 @@ export function createPlanAndExecuteStrategy(
           ],
           "Plan-and-Execute executor",
         );
-        const output = result.output;
+        // Re-validate: not every model wrapper enforces the schema, and the tool set must stay
+        // closed (base tools + this run's extra tools) — an unknown tool name is an error.
+        const output = executorSchema.parse(result.output);
         const requestedSeverity = unsupportedRequestedSeverity(state.input);
         if (output.tool === "open_incident" && requestedSeverity) {
           throw new Error(
             `Requested severity "${requestedSeverity}" is unsupported; use low, medium, high, or critical.`,
           );
         }
-        const args = executorSchema.shape.args.parse(output.args);
-        const observation = await invokeOpsTool(tools, output.tool, args);
+        const args = executorArgsSchema.parse(output.args);
+        const extra = extraTools.get(output.tool);
+        const observation = extra
+          ? String(await extra.invoke(args))
+          : await invokeOpsTool(tools, output.tool as OperationalToolName, args);
         const done: [string, string] = [step, observation];
 
         return {
@@ -355,9 +379,9 @@ export function createPlanAndExecuteStrategy(
 
 export const planAndExecuteStrategy: ReasoningStrategy = {
   name: "plan-and-execute",
-  async run(input) {
+  async run(input, context) {
     return createPlanAndExecuteStrategy({
       store: new InMemoryOpsStore(primarySeed),
-    }).run(input);
+    }).run(input, context);
   },
 };

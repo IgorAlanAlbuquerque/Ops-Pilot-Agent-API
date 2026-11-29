@@ -30,8 +30,8 @@ export function withConversationHistory(
 ): ReasoningStrategy {
   return {
     name: strategy.name,
-    run(input) {
-      return strategy.run({ ...input, input: composeInputWithHistory(input.input, history) });
+    run(input, context) {
+      return strategy.run({ ...input, input: composeInputWithHistory(input.input, history) }, context);
     },
   };
 }

@@ -1,3 +1,4 @@
+import type { StructuredToolInterface } from "@langchain/core/tools";
 import { z } from "zod";
 
 export type OperationalToolName =
@@ -87,7 +88,16 @@ export interface ReasoningResult {
   metrics: ReasoningMetrics;
 }
 
+/**
+ * Per-run extras passed alongside the input. Kept separate from `ReasoningInput`, which is
+ * Zod-parsed (unknown keys stripped) and must stay serializable.
+ */
+export interface ReasoningRunContext {
+  /** Additional tools offered for this run only (e.g. tools bound to the requesting user). */
+  extraTools?: readonly StructuredToolInterface[];
+}
+
 export interface ReasoningStrategy {
   name: string;
-  run(input: ReasoningInput): Promise<ReasoningResult>;
+  run(input: ReasoningInput, context?: ReasoningRunContext): Promise<ReasoningResult>;
 }

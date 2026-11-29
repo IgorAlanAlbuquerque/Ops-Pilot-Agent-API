@@ -32,7 +32,7 @@ export function createReactStrategy(
 ): ReasoningStrategy {
   return {
     name: "react",
-    async run(input) {
+    async run(input, context) {
       const {
         input: request,
         maxIterations,
@@ -41,19 +41,23 @@ export function createReactStrategy(
       const startedAt = Date.now();
       const model = (dependencies.modelFactory ?? createModel)();
       let executedToolCalls = 0;
-      const tools = Object.values(
-        createOpsTools(dependencies.store, {
-          fetch: dependencies.fetch,
-          beforeToolCall: () => {
-            if (executedToolCalls >= maxIterations) {
-              blockedToolCall = true;
-              return false;
-            }
-            executedToolCalls += 1;
-            return true;
-          },
-        }),
-      );
+      const tools = [
+        ...Object.values(
+          createOpsTools(dependencies.store, {
+            fetch: dependencies.fetch,
+            beforeToolCall: () => {
+              if (executedToolCalls >= maxIterations) {
+                blockedToolCall = true;
+                return false;
+              }
+              executedToolCalls += 1;
+              return true;
+            },
+          }),
+        ),
+        // Generic per-run tools (e.g. bound to the requesting user); the recursion limit still caps the loop.
+        ...(context?.extraTools ?? []),
+      ];
       const agent = createReactAgent({
         llm: model,
         tools,
@@ -114,7 +118,7 @@ export function createReactStrategy(
 
 export const reactStrategy: ReasoningStrategy = {
   name: "react",
-  async run(input) {
-    return createReactStrategy({ store: new InMemoryOpsStore(primarySeed) }).run(input);
+  async run(input, context) {
+    return createReactStrategy({ store: new InMemoryOpsStore(primarySeed) }).run(input, context);
   },
 };

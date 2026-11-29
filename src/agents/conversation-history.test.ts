@@ -48,3 +48,20 @@ test("withConversationHistory forwards the composed input and returns the result
     },
   ]);
 });
+
+test("withConversationHistory forwards the run context unchanged", async () => {
+  const received: unknown[] = [];
+  const inner: ReasoningStrategy = {
+    name: "react",
+    async run(_input, context) {
+      received.push(context);
+      return { answer: "ok", trace: [], metrics: { llmCalls: 1, latencyMs: 1 } };
+    },
+  };
+  const context = { extraTools: [] };
+  await withConversationHistory(inner, [message(1, "user", "Q1")]).run(
+    { input: "Q2", maxIterations: 2, responseStyle: "plain" },
+    context,
+  );
+  assert.equal(received[0], context);
+});

@@ -5,6 +5,7 @@ import {
   FakeListChatModel,
   FakeStreamingChatModel,
 } from "@langchain/core/utils/testing";
+import { tool } from "@langchain/core/tools";
 import { z } from "zod";
 import { InMemoryOpsStore } from "../models/in-memory-ops-store.ts";
 import { primarySeed } from "../services/seed-data.ts";
@@ -467,4 +468,68 @@ test("Plan-and-Execute executes check_provider_status through an injected fetch"
     ),
   );
   assert.deepEqual(requested, ["https://www.cloudflarestatus.com/api/v2/status.json"]);
+});
+
+// --- 010: generic per-run extra tools ---------------------------------------------------------
+
+function echoExtraTool() {
+  return tool(async ({ value }: { value: string }) => `echo:${value}`, {
+    name: "echo_extra",
+    description: "Echoes the given value (test-only extra tool).",
+    schema: z.object({ value: z.string() }),
+  });
+}
+
+test("ReAct binds per-run extra tools alongside the operational tools", async () => {
+  const model = new ToolNameCapturingModel({ responses: ["No tool needed."] });
+  const strategy = createReactStrategy({ store: new InMemoryOpsStore(primarySeed), modelFactory: () => model });
+
+  await strategy.run({ input: "hello", maxIterations: 2 }, { extraTools: [echoExtraTool()] });
+
+  const names = new Set(model.boundToolNames);
+  assert.ok(names.has("echo_extra"));
+  for (const base of ["list_alerts", "list_incidents", "open_incident", "resolve_incident", "consult_runbook", "check_provider_status"]) {
+    assert.ok(names.has(base), base);
+  }
+});
+
+test("Plan-and-Execute executes a per-run extra tool by name", async () => {
+  const model = new FakeListChatModel({
+    responses: [
+      JSON.stringify({ steps: ["Use echo."] }),
+      JSON.stringify({ tool: "echo_extra", args: { value: "x" } }),
+    ],
+  });
+  const strategy = createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+    enableReplanner: false,
+  });
+
+  const result = await strategy.run({ input: "echo x", maxIterations: 2 }, { extraTools: [echoExtraTool()] });
+
+  assert.deepEqual(result.trace.find((event) => event.type === "action"), {
+    type: "action",
+    tool: "echo_extra",
+    args: { value: "x" },
+  });
+  assert.ok(result.trace.some((event) => event.type === "observation" && event.content === "echo:x"));
+});
+
+test("Plan-and-Execute keeps its tool set closed when no extra tools are given", async () => {
+  const model = new FakeListChatModel({
+    responses: [
+      JSON.stringify({ steps: ["Use echo."] }),
+      JSON.stringify({ tool: "echo_extra", args: { value: "x" } }),
+      JSON.stringify({ tool: "echo_extra", args: { value: "x" } }),
+      JSON.stringify({ tool: "echo_extra", args: { value: "x" } }),
+    ],
+  });
+  const strategy = createPlanAndExecuteStrategy({
+    store: new InMemoryOpsStore(primarySeed),
+    modelFactory: () => model,
+    enableReplanner: false,
+  });
+
+  await assert.rejects(strategy.run({ input: "echo x", maxIterations: 2 }));
 });

@@ -265,3 +265,22 @@ test("a strategy without an answer trace event gets a final approved answer even
     [{ content: result.answer, approved: true }],
   );
 });
+
+test("withReflection forwards the run context unchanged to the inner strategy", async () => {
+  const received: unknown[] = [];
+  const inner: ReasoningStrategy = {
+    name: "react",
+    async run(_input, context) {
+      received.push(context);
+      return createResult();
+    },
+  };
+  const context = { extraTools: [] };
+  const reflected = withReflection(inner, {
+    modelFactory: () => new FakeListChatModel({ responses: [JSON.stringify({ approved: true, feedback: "" })] }),
+  });
+
+  await reflected.run({ input: "check", maxIterations: 2 }, context);
+
+  assert.equal(received[0], context);
+});
