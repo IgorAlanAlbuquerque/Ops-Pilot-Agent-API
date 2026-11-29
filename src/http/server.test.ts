@@ -4,6 +4,7 @@ import test from "node:test";
 import type { Express } from "express";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { createChatService } from "../services/chat.ts";
+import { SqliteConversationStore } from "../store/sqlite-conversation-store.ts";
 import type { ReasoningResult, ReasoningStrategy } from "../agents/types.ts";
 import { createChatApp } from "./server.ts";
 
@@ -12,6 +13,13 @@ const fakeResult: ReasoningResult = {
   trace: [{ type: "answer", content: "The fake strategy completed." }],
   metrics: { llmCalls: 1, latencyMs: 5 },
 };
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Throwaway conversation storage: tests never touch data/opspilot.db. */
+function memoryConversations(): SqliteConversationStore {
+  return new SqliteConversationStore(":memory:");
+}
 
 interface RunningServer {
   server: ReturnType<typeof createServer>;
@@ -70,7 +78,7 @@ test("POST /chat defaults to react and returns the strategy result shape", async
     ["plan-and-execute", fakeStrategy("plan-and-execute", calls)],
   ]);
   const app = createChatApp({
-    chatService: createChatService({ strategies }),
+    chatService: createChatService({ strategies, conversations: memoryConversations() }),
   });
   const running = await listen(app);
 
@@ -79,8 +87,12 @@ test("POST /chat defaults to react and returns the strategy result shape", async
     const body = await response.json();
 
     assert.equal(response.status, 200);
-    assert.deepEqual(Object.keys(body), ["answer", "trace", "metrics"]);
-    assert.deepEqual(body, fakeResult);
+    assert.deepEqual(Object.keys(body), ["conversationId", "answer", "trace", "metrics"]);
+    assert.match(body.conversationId, UUID);
+    assert.deepEqual(
+      { answer: body.answer, trace: body.trace, metrics: body.metrics },
+      { ...fakeResult, metrics: { ...fakeResult.metrics, historyMessages: 0 } },
+    );
     assert.deepEqual(calls, [
       {
         name: "react",
@@ -103,7 +115,7 @@ test("POST /chat invokes a registered strategy by name", async () => {
     ["plan-and-execute", fakeStrategy("plan-and-execute", calls)],
   ]);
   const app = createChatApp({
-    chatService: createChatService({ strategies }),
+    chatService: createChatService({ strategies, conversations: memoryConversations() }),
   });
   const running = await listen(app);
 
@@ -146,6 +158,7 @@ test("POST /chat applies Reflection only when requested", async () => {
   const app = createChatApp({
     chatService: createChatService({
       strategies,
+      conversations: memoryConversations(),
       reflectionOptions: {
         modelFactory: () => {
           modelFactoryCalls += 1;
@@ -197,6 +210,7 @@ test("POST /chat reflects the default strategy when strategy is omitted", async 
   const app = createChatApp({
     chatService: createChatService({
       strategies: new Map([["react", fakeStrategy("react", calls)]]),
+      conversations: memoryConversations(),
       reflectionOptions: { modelFactory: () => model },
     }),
   });
@@ -230,7 +244,7 @@ test("POST /chat reports validation, strategy, and timeout errors without a late
     ],
   ]);
   const app = createChatApp({
-    chatService: createChatService({ strategies }),
+    chatService: createChatService({ strategies, conversations: memoryConversations() }),
   });
   const running = await listen(app);
 
@@ -338,5 +352,104 @@ test("POST /chat reports validation, strategy, and timeout errors without a late
     await new Promise((resolve) => setTimeout(resolve, 40));
   } finally {
     await close(lateRunning.server);
+  }
+});
+
+// --- 009: persistent conversation over HTTP ----------------------------------
+
+test("POST /chat continues a conversation when the returned conversationId is sent back", async () => {
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const conversations = memoryConversations();
+  const app = createChatApp({
+    chatService: createChatService({
+      strategies: new Map([["react", fakeStrategy("react", calls)]]),
+      conversations,
+    }),
+  });
+  const running = await listen(app);
+
+  try {
+    const first = await postChat(running.url, { message: "primeira" });
+    const firstBody = await first.json();
+    assert.equal(first.status, 200);
+    assert.match(firstBody.conversationId, UUID);
+    assert.equal(firstBody.metrics.historyMessages, 0);
+
+    const second = await postChat(running.url, {
+      message: "segunda",
+      conversationId: firstBody.conversationId,
+    });
+    const secondBody = await second.json();
+    assert.equal(second.status, 200);
+    assert.equal(secondBody.conversationId, firstBody.conversationId);
+    assert.equal(secondBody.metrics.historyMessages, 2);
+    const secondInput = (calls[1]?.input as { input: string }).input;
+    assert.ok(secondInput.includes("Usuário: primeira"));
+    assert.ok(secondInput.endsWith("Nova mensagem do usuário:\nsegunda"));
+    assert.equal((await conversations.lastMessages(firstBody.conversationId, 12)).length, 4);
+  } finally {
+    await close(running.server);
+    conversations.close();
+  }
+});
+
+test("POST /chat stores nothing for a turn that exceeds the deadline", async () => {
+  const conversations = memoryConversations();
+  const { id } = await conversations.create();
+  let finished!: () => void;
+  const strategyDone = new Promise<void>((resolve) => {
+    finished = resolve;
+  });
+  const slow: ReasoningStrategy = {
+    name: "react",
+    async run() {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      finished();
+      return fakeResult;
+    },
+  };
+  const app = createChatApp({
+    timeoutMs: 50,
+    chatService: createChatService({ strategies: new Map([["react", slow]]), conversations }),
+  });
+  const running = await listen(app);
+
+  try {
+    const response = await postChat(running.url, { message: "lenta", conversationId: id });
+    assert.equal(response.status, 504);
+    await strategyDone;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(await conversations.lastMessages(id, 12), []);
+  } finally {
+    await close(running.server);
+    conversations.close();
+  }
+});
+
+test("POST /chat rejects a malformed conversationId with 400 and an unknown one with 404", async () => {
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const conversations = memoryConversations();
+  const app = createChatApp({
+    chatService: createChatService({
+      strategies: new Map([["react", fakeStrategy("react", calls)]]),
+      conversations,
+    }),
+  });
+  const running = await listen(app);
+
+  try {
+    const malformed = await postChat(running.url, { message: "x", conversationId: "not-a-uuid" });
+    assert.equal(malformed.status, 400);
+    assert.ok(Array.isArray((await malformed.json()).issues));
+
+    const unknownId = globalThis.crypto.randomUUID();
+    const unknown = await postChat(running.url, { message: "x", conversationId: unknownId });
+    assert.equal(unknown.status, 404);
+    assert.deepEqual(await unknown.json(), { error: "Conversation not found", conversationId: unknownId });
+    assert.equal(calls.length, 0);
+    assert.equal(await conversations.exists(unknownId), false);
+  } finally {
+    await close(running.server);
+    conversations.close();
   }
 });

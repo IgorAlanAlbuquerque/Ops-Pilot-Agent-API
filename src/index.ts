@@ -3,6 +3,7 @@ import { createStrategyRegistry } from "./agents/index.ts";
 import { createChatApp } from "./http/server.ts";
 import { createChatService } from "./services/chat.ts";
 import { primarySeed } from "./services/seed-data.ts";
+import { SqliteConversationStore } from "./store/sqlite-conversation-store.ts";
 import { SqliteOpsStore } from "./store/sqlite-ops-store.ts";
 
 function configuredPort(): number {
@@ -16,12 +17,19 @@ function configuredPort(): number {
 async function startServer(): Promise<void> {
   const port = configuredPort();
   const store = new SqliteOpsStore();
+  // Same OPSPILOT_DB resolution as the ops store: conversations live in the same local database.
+  const conversations = new SqliteConversationStore();
+  const closeStores = (): void => {
+    conversations.close();
+    store.close();
+  };
   let server: ReturnType<typeof createServer> | undefined;
 
   try {
     await store.seed(primarySeed);
     const chatService = createChatService({
       strategies: createStrategyRegistry(store),
+      conversations,
     });
     const httpServer = createServer(createChatApp({ chatService }));
     server = httpServer;
@@ -39,12 +47,12 @@ async function startServer(): Promise<void> {
       httpServer.listen(port);
     });
   } catch (error) {
-    store.close();
+    closeStores();
     throw error;
   }
 
   if (!server) {
-    store.close();
+    closeStores();
     throw new Error("HTTP server was not initialized.");
   }
   server.on("error", (error) => {
@@ -63,7 +71,7 @@ async function startServer(): Promise<void> {
     server.close((serverError) => {
       void (async () => {
         try {
-          store.close();
+          closeStores();
           if (serverError) {
             throw serverError;
           }

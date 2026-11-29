@@ -2,14 +2,18 @@ import express from "express";
 import type { ErrorRequestHandler, Express } from "express";
 import { z } from "zod";
 import {
+  ConversationNotFoundError,
+  HISTORY_LIMIT,
   UnknownStrategyError,
   type ChatRequest,
+  type ChatRunOptions,
 } from "../services/chat.ts";
 
 const chatRequestSchema = z.object({
   message: z.string().trim().min(1),
   strategy: z.string().trim().default("react"),
   reflect: z.boolean().default(false),
+  conversationId: z.uuid().optional(),
 });
 
 const traceEventSchema = z.union([
@@ -44,17 +48,19 @@ const traceEventSchema = z.union([
 ]);
 
 const chatResultSchema = z.object({
+  conversationId: z.uuid(),
   answer: z.string(),
   trace: z.array(traceEventSchema),
   metrics: z.object({
     llmCalls: z.number().int().nonnegative(),
     latencyMs: z.number().nonnegative(),
+    historyMessages: z.number().int().min(0).max(HISTORY_LIMIT),
   }),
 });
 
 export interface ChatAppOptions {
   chatService: {
-    run(request: ChatRequest): Promise<unknown>;
+    run(request: ChatRequest, options?: ChatRunOptions): Promise<unknown>;
   };
   timeoutMs?: number;
 }
@@ -77,14 +83,22 @@ function isMalformedJson(error: unknown): boolean {
   );
 }
 
+/**
+ * Races `operation` against the deadline. When the deadline fires, the signal handed to the
+ * operation is aborted so late work (for example storing a conversation turn) can be skipped.
+ */
 function runWithDeadline<T>(
-  operation: () => Promise<T>,
+  operation: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number,
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const execution = Promise.resolve().then(operation);
+  const controller = new AbortController();
+  const execution = Promise.resolve().then(() => operation(controller.signal));
   const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new RequestTimeoutError()), timeoutMs);
+    timer = setTimeout(() => {
+      controller.abort(new RequestTimeoutError());
+      reject(new RequestTimeoutError());
+    }, timeoutMs);
   });
   return Promise.race([execution, deadline]).finally(() => {
     if (timer !== undefined) {
@@ -111,11 +125,12 @@ export function createChatApp(options: ChatAppOptions): Express {
     try {
       const result = chatResultSchema.parse(
         await runWithDeadline(
-          () => options.chatService.run(parsed.data),
+          (signal) => options.chatService.run(parsed.data, { signal }),
           timeoutMs,
         ),
       );
       response.status(200).json({
+        conversationId: result.conversationId,
         answer: result.answer,
         trace: result.trace,
         metrics: result.metrics,
@@ -145,6 +160,13 @@ export function createChatApp(options: ChatAppOptions): Express {
       response.status(422).json({
         error: "Unknown strategy",
         strategy: error.strategy,
+      });
+      return;
+    }
+    if (error instanceof ConversationNotFoundError) {
+      response.status(404).json({
+        error: "Conversation not found",
+        conversationId: error.conversationId,
       });
       return;
     }
