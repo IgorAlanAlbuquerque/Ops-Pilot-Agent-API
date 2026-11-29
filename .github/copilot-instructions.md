@@ -7,6 +7,8 @@ OpusPilot é um copiloto de plantão para gerenciar alertas e incidentes de prod
 - Zod valida entradas e saídas nas fronteiras HTTP e CLI.
 - Express e SQLite via `node:sqlite`.
 - Testes com `node:test` via `tsx`.
+- Memória semântica por usuário (`/chat` com `userId` opcional) em `src/memory/`: embeddings locais com `@huggingface/transformers` (all-MiniLM-L6-v2, fp32), carregados sob demanda; o modelo fica em cache em `OPSPILOT_MODEL_CACHE` (padrão `data/models`, ignorado pelo git). Importe a biblioteca só de forma dinâmica em `src/memory/embeddings.ts`. Testes usam `fake-embedder.ts`; o teste do modelo real pode ser pulado com `OPSPILOT_SKIP_MODEL_TESTS=1`.
+- Fatos são aprendidos automaticamente por um refletor em segundo plano (`src/memory/learning-reflector.ts`) depois de cada turno com `userId`: ele lê só a mensagem do usuário, nunca aprende pedidos pontuais e nunca grava segredos (`secret-guard.ts`). A única tool de memória é `forget_preference`, que remove a memória mais parecida do usuário só se a similaridade for ≥ 0.6. A reflexão nunca atrasa nem altera a resposta, e o texto dos fatos nunca vai para o log.
 
 ## Comandos
 - `npm run dev` — inicia `src/index.ts`.

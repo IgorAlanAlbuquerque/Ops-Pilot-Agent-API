@@ -52,7 +52,20 @@ e reverter.
   (`console.log`, `console.info`, `process.stdout.write`) e todo diagnóstico MUST ir para o stderr.
   O server MUST NOT importar entrypoints que escrevem no stdout (`src/index.ts`, `src/seed.ts`,
   `src/arena.ts`, `src/bench.ts`).
-- `node:test` via `tsx` para testes.
+- `@huggingface/transformers` para memória semântica local por usuário (`src/memory/`): embeddings
+  all-MiniLM-L6-v2 em fp32, com `pooling: "mean"` e `normalize: true`, num lazy singleton. A
+  biblioteca MUST ser importada somente de forma dinâmica em `src/memory/embeddings.ts`, para não
+  carregar o runtime ONNX em entrypoints e testes que não geram embeddings.
+- O cache do modelo fica em `OPSPILOT_MODEL_CACHE` (padrão `data/models`), não é versionado e MUST
+  estar coberto pelo `.gitignore` (regra `/data/`).
+- A tabela `memories` vive no mesmo SQLite e segue as mesmas regras (DDL idempotente, prepared
+  statements). Memórias MUST ser isoladas por `userId`, e as tools de memória MUST receber o
+  `userId` vinculado pelo servidor, nunca como entrada do modelo.
+- Exceção registrada (feature 010): `src/memory/memory-store.ts` reúne o contrato e a
+  implementação SQLite, em vez do padrão `src/models/` + `src/store/`.
+- `node:test` via `tsx` para testes. Testes de memória MUST usar um embedder determinístico falso.
+  O único teste com o modelo real pode ser pulado com `OPSPILOT_SKIP_MODEL_TESTS=1` e, quando o
+  modelo estiver indisponível, MUST ser pulado com o motivo explícito, nunca falhar em silêncio.
 
 Comandos:
 
@@ -93,4 +106,4 @@ OpusPilot. Os arquivos de orientação dos agentes (`CLAUDE.md`, quando existir,
   revisões de código MUST verificar aderência aos princípios. Desvios MUST ser justificados por
   escrito no plano da feature.
 
-**Version**: 1.3.0 | **Ratified**: 2026-11-12 | **Last Amended**: 2026-11-28
+**Version**: 1.4.0 | **Ratified**: 2026-11-12 | **Last Amended**: 2026-11-28
