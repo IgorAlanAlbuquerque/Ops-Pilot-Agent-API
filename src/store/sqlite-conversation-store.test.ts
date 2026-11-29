@@ -118,3 +118,161 @@ test("conversations survive closing and reopening the same database file", async
     rmSync(directory, { recursive: true });
   }
 });
+
+// --- 013: summary storage -----------------------------------------------------
+
+/** Appends `count` single messages m1..mN and returns their ids in order. */
+async function seedMessages(store: SqliteConversationStore, id: string, count: number) {
+  for (let index = 1; index <= count; index += 1) {
+    await store.append(id, { role: index % 2 === 1 ? "user" : "assistant", content: `m${index}` });
+  }
+  return (await store.messagesAfter(id, 0)).map((message) => message.id);
+}
+
+test("a fresh conversation has no summary and an unknown one reads as empty", async () => {
+  const store = new SqliteConversationStore(":memory:");
+  try {
+    const { id } = await store.create();
+    assert.equal(await store.summary(id), null);
+    assert.deepEqual(await store.messagesAfter(id, 0), []);
+
+    const unknown = globalThis.crypto.randomUUID();
+    assert.equal(await store.summary(unknown), null);
+    assert.deepEqual(await store.messagesAfter(unknown, 0), []);
+  } finally {
+    store.close();
+  }
+});
+
+test("messagesAfter returns the messages past the cursor, oldest first", async () => {
+  const store = new SqliteConversationStore(":memory:");
+  try {
+    const { id } = await store.create();
+    const ids = await seedMessages(store, id, 6);
+
+    assert.deepEqual(
+      (await store.messagesAfter(id, 0)).map((message) => message.content),
+      ["m1", "m2", "m3", "m4", "m5", "m6"],
+    );
+    assert.deepEqual(
+      (await store.messagesAfter(id, ids[2] ?? 0)).map((message) => message.content),
+      ["m4", "m5", "m6"],
+    );
+    assert.deepEqual(await store.messagesAfter(id, ids[5] ?? 0), []);
+    await assert.rejects(store.messagesAfter(id, -1));
+    await assert.rejects(store.messagesAfter(id, 1.5));
+  } finally {
+    store.close();
+  }
+});
+
+test("saveSummary inserts, then only replaces a summary that covers more messages", async () => {
+  const store = new SqliteConversationStore(":memory:");
+  try {
+    const { id } = await store.create();
+    const ids = await seedMessages(store, id, 24);
+
+    assert.equal(
+      await store.saveSummary(id, {
+        content: "Decisões: congelar deploys.",
+        coveredCount: 8,
+        coveredUntilMessageId: ids[7] ?? 0,
+      }),
+      true,
+    );
+    const first = await store.summary(id);
+    assert.equal(first?.content, "Decisões: congelar deploys.");
+    assert.equal(first?.coveredCount, 8);
+    assert.equal(first?.coveredUntilMessageId, ids[7]);
+    assert.equal(first?.conversationId, id);
+    assert.ok(first?.updatedAt instanceof Date);
+
+    // Forward: replaced.
+    assert.equal(
+      await store.saveSummary(id, {
+        content: "Decisões: congelar deploys; INC-42 aberto.",
+        coveredCount: 16,
+        coveredUntilMessageId: ids[15] ?? 0,
+      }),
+      true,
+    );
+    assert.equal((await store.summary(id))?.coveredCount, 16);
+
+    // Equal and backward: refused, nothing changes (FR-011).
+    for (const coveredCount of [16, 8]) {
+      assert.equal(
+        await store.saveSummary(id, {
+          content: "resumo atrasado",
+          coveredCount,
+          coveredUntilMessageId: ids[7] ?? 0,
+        }),
+        false,
+      );
+    }
+    const kept = await store.summary(id);
+    assert.equal(kept?.coveredCount, 16);
+    assert.equal(kept?.content, "Decisões: congelar deploys; INC-42 aberto.");
+    assert.equal(kept?.coveredUntilMessageId, ids[15]);
+  } finally {
+    store.close();
+  }
+});
+
+test("an invalid summary is rejected before anything is written", async () => {
+  const store = new SqliteConversationStore(":memory:");
+  try {
+    const { id } = await store.create();
+    const ids = await seedMessages(store, id, 8);
+    const valid = { content: "ok", coveredCount: 8, coveredUntilMessageId: ids[7] ?? 0 };
+    const invalid = [
+      ["blank content", { ...valid, content: "   " }],
+      // 604 code points → 151 estimated tokens, over SUMMARY_TOKEN_BUDGET.
+      ["over budget", { ...valid, content: "a".repeat(604) }],
+      ["zero coveredCount", { ...valid, coveredCount: 0 }],
+      ["fractional coveredCount", { ...valid, coveredCount: 1.5 }],
+      ["zero cursor", { ...valid, coveredUntilMessageId: 0 }],
+    ] as const;
+
+    for (const [label, input] of invalid) {
+      await assert.rejects(store.saveSummary(id, input), Error, label);
+      assert.equal(await store.summary(id), null, label);
+    }
+
+    // Exactly at the budget is accepted.
+    assert.equal(await store.saveSummary(id, { ...valid, content: "a".repeat(600) }), true);
+  } finally {
+    store.close();
+  }
+});
+
+test("a summary survives closing and reopening the same database file", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "opspilot-summary-"));
+  const path = join(directory, "ops.db");
+  try {
+    let store = new SqliteConversationStore(path);
+    const { id } = await store.create();
+    const ids = await seedMessages(store, id, 16);
+    await store.saveSummary(id, {
+      content: "Decisões: congelar deploys; Pendências: confirmar provedor.",
+      coveredCount: 8,
+      coveredUntilMessageId: ids[7] ?? 0,
+    });
+    store.close();
+
+    store = new SqliteConversationStore(path);
+    const summary = await store.summary(id);
+    assert.equal(summary?.content, "Decisões: congelar deploys; Pendências: confirmar provedor.");
+    assert.equal(summary?.coveredCount, 8);
+    assert.equal(summary?.coveredUntilMessageId, ids[7]);
+    assert.deepEqual(
+      (await store.messagesAfter(id, summary?.coveredUntilMessageId ?? 0)).map((m) => m.content),
+      ["m9", "m10", "m11", "m12", "m13", "m14", "m15", "m16"],
+    );
+    store.close();
+
+    // Idempotent DDL with the summary table present.
+    new SqliteConversationStore(path).close();
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
+});
