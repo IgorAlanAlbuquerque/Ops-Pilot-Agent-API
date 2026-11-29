@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
-import type { ReasoningInput, ReasoningStrategy } from "../agents/types.ts";
+import type { ReasoningInput, ReasoningRunContext, ReasoningStrategy } from "../agents/types.ts";
+import { angleFor, angleVector, createFakeEmbedder, createTableEmbedder } from "../memory/fake-embedder.ts";
+import type { LearningReflector } from "../memory/learning-reflector.ts";
+import { SqliteMemoryStore } from "../memory/memory-store.ts";
 import { SqliteConversationStore } from "../store/sqlite-conversation-store.ts";
 import { ConversationNotFoundError, createChatService, HISTORY_LIMIT } from "./chat.ts";
 
@@ -204,5 +207,305 @@ test("only the 12 most recent stored messages are sent, oldest first", async () 
     }
   } finally {
     conversations.close();
+  }
+});
+
+// --- 010: semantic memory --------------------------------------------------------------------
+
+interface CapturedRun {
+  input: string;
+  context: ReasoningRunContext | undefined;
+}
+
+function capturingStrategy(): ReasoningStrategy & { runs: CapturedRun[] } {
+  const runs: CapturedRun[] = [];
+  return {
+    name: "react",
+    runs,
+    async run(input: ReasoningInput, context?: ReasoningRunContext) {
+      runs.push({ input: input.input, context });
+      return { answer: `resposta ${runs.length}`, trace: [], metrics: { llmCalls: 1, latencyMs: 1 } };
+    },
+  };
+}
+
+/** Table embedder: "F" is 0.8 similar to every message used below; "far" is unrelated. */
+function memoryEmbedder() {
+  const message = angleVector(0);
+  return createTableEmbedder({
+    F: angleVector(angleFor(0.8)),
+    far: angleVector(angleFor(0.1)),
+    "qual o meu nome?": message,
+    "e agora?": message,
+    primeira: message,
+  });
+}
+
+test("with userId, recalled memories come first, then history, then the new message", async () => {
+  const strategy = capturingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  const memories = new SqliteMemoryStore(":memory:", memoryEmbedder());
+  const chat = createChatService({ strategies: new Map([["react", strategy]]), conversations, memories });
+  try {
+    await memories.remember("igor", "F");
+    await memories.remember("igor", "far");
+
+    const first = await chat.run({ message: "qual o meu nome?", strategy: "react", reflect: false, userId: "igor" });
+    assert.equal(first.metrics.recalledMemories, 1);
+    assert.ok(strategy.runs[0]?.input.startsWith("Memórias do usuário"));
+    assert.ok(strategy.runs[0]?.input.includes("\n- F\n"));
+    assert.ok(!strategy.runs[0]?.input.includes("far"));
+
+    const second = await chat.run({
+      message: "e agora?",
+      strategy: "react",
+      reflect: false,
+      userId: "igor",
+      conversationId: first.conversationId,
+    });
+    const input = strategy.runs[1]?.input ?? "";
+    const memoryAt = input.indexOf("Memórias do usuário");
+    const historyAt = input.indexOf("Histórico recente da conversa");
+    const messageAt = input.indexOf("Nova mensagem do usuário:\ne agora?");
+    assert.ok(memoryAt === 0 && memoryAt < historyAt && historyAt < messageAt, input);
+    assert.equal(second.metrics.recalledMemories, 1);
+    assert.equal(second.metrics.historyMessages, 2);
+  } finally {
+    conversations.close();
+    memories.close();
+  }
+});
+
+test("without userId memory is never consulted and recalledMemories is 0", async () => {
+  const strategy = capturingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  const memories = new SqliteMemoryStore(":memory:", memoryEmbedder());
+  let recallCalls = 0;
+  const original = memories.recall.bind(memories);
+  memories.recall = async (...args) => {
+    recallCalls += 1;
+    return original(...args);
+  };
+  const chat = createChatService({ strategies: new Map([["react", strategy]]), conversations, memories });
+  try {
+    const result = await chat.run({ message: "primeira", strategy: "react", reflect: false });
+    assert.equal(recallCalls, 0);
+    assert.equal(result.metrics.recalledMemories, 0);
+    assert.equal(strategy.runs[0]?.input, "primeira");
+    assert.equal(strategy.runs[0]?.context?.extraTools, undefined);
+
+    const noStore = createChatService({ strategies: new Map([["react", strategy]]), conversations });
+    const withUser = await noStore.run({ message: "primeira", strategy: "react", reflect: false, userId: "igor" });
+    assert.equal(withUser.metrics.recalledMemories, 0);
+  } finally {
+    conversations.close();
+    memories.close();
+  }
+});
+
+test("a recall failure is logged and the turn still answers without memory", async () => {
+  const strategy = capturingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  const memories = new SqliteMemoryStore(":memory:", {
+    async embed() {
+      throw new Error("model unavailable");
+    },
+  });
+  const chat = createChatService({ strategies: new Map([["react", strategy]]), conversations, memories });
+  const originalError = console.error;
+  const logged: unknown[][] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  try {
+    const result = await chat.run({ message: "primeira", strategy: "react", reflect: false, userId: "igor" });
+    assert.equal(result.metrics.recalledMemories, 0);
+    assert.equal(result.answer, "resposta 1");
+    assert.equal(strategy.runs[0]?.input, "primeira");
+    assert.equal(logged.length, 1);
+  } finally {
+    console.error = originalError;
+    conversations.close();
+    memories.close();
+  }
+});
+
+test("with userId the strategy receives only forget_preference, bound to that user", async () => {
+  const strategy = capturingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  const memories = new SqliteMemoryStore(":memory:", createFakeEmbedder());
+  const chat = createChatService({ strategies: new Map([["react", strategy]]), conversations, memories });
+  try {
+    const fact = "O usuário se chama Igor";
+    await memories.remember("igor", fact);
+    await memories.remember("outra", fact);
+
+    await chat.run({ message: "esqueça meu nome", strategy: "react", reflect: false, userId: "igor" });
+    const tools = strategy.runs[0]?.context?.extraTools ?? [];
+    assert.deepEqual(tools.map((tool) => tool.name), ["forget_preference"]);
+
+    await tools[0]?.invoke({ preference: fact });
+    assert.equal((await memories.recall("igor", fact)).length, 0);
+    assert.equal((await memories.recall("outra", fact)).length, 1);
+  } finally {
+    conversations.close();
+    memories.close();
+  }
+});
+
+// --- 011: learning reflector --------------------------------------------------------------
+
+interface ScheduledReflection {
+  userId: string;
+  message: string;
+}
+
+/** Fake reflector: records schedule() calls; its background work stays pending until released. */
+function deferredReflector(options: { throwOnSchedule?: boolean } = {}) {
+  const scheduled: ScheduledReflection[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const reflector: LearningReflector = {
+    async reflect() {
+      await pending;
+      return "none";
+    },
+    schedule(userId, message) {
+      if (options.throwOnSchedule) {
+        throw new Error("reflector exploded");
+      }
+      scheduled.push({ userId, message });
+      void pending;
+    },
+    async drain() {
+      await pending;
+    },
+  };
+  return { reflector, scheduled, release };
+}
+
+function memoryChat(strategy: ReasoningStrategy, reflector: LearningReflector, withMemories = true) {
+  const conversations = new SqliteConversationStore(":memory:");
+  const memories = withMemories ? new SqliteMemoryStore(":memory:", createFakeEmbedder()) : undefined;
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    ...(memories ? { memories } : {}),
+    reflector,
+  });
+  return {
+    chat,
+    close() {
+      conversations.close();
+      memories?.close();
+    },
+  };
+}
+
+test("a successful turn with userId schedules a reflection on the raw user message", async () => {
+  const { reflector, scheduled, release } = deferredReflector();
+  const { chat, close } = memoryChat(capturingStrategy(), reflector);
+  try {
+    await chat.run({ message: "me chame de Igor", strategy: "react", reflect: false, userId: "igor" });
+    assert.deepEqual(scheduled, [{ userId: "igor", message: "me chame de Igor" }]);
+  } finally {
+    release();
+    close();
+  }
+});
+
+test("the response does not wait for a reflection that is still pending", async () => {
+  const { reflector, release } = deferredReflector();
+  const withReflector = memoryChat(capturingStrategy(), reflector);
+  const withoutReflector = memoryChat(capturingStrategy(), deferredReflector().reflector);
+  try {
+    // The reflector's work never settles until release(); run() must resolve regardless.
+    const result = await withReflector.chat.run({ message: "prefiro respostas curtas", strategy: "react", reflect: false, userId: "igor" });
+    const baseline = await withoutReflector.chat.run({ message: "prefiro respostas curtas", strategy: "react", reflect: false, userId: "igor" });
+    assert.equal(result.answer, baseline.answer);
+    assert.deepEqual(result.metrics, { ...baseline.metrics, latencyMs: result.metrics.latencyMs });
+  } finally {
+    release();
+    withReflector.close();
+    withoutReflector.close();
+  }
+});
+
+test("no reflection is scheduled without userId, without memories, or for failed and aborted turns", async () => {
+  const cases: Array<{ label: string; run: (chat: ReturnType<typeof memoryChat>["chat"]) => Promise<unknown>; strategy?: ReasoningStrategy; withMemories?: boolean }> = [
+    { label: "no userId", run: (chat) => chat.run({ message: "x", strategy: "react", reflect: false }) },
+    { label: "no memories", withMemories: false, run: (chat) => chat.run({ message: "x", strategy: "react", reflect: false, userId: "igor" }) },
+    {
+      label: "strategy fails",
+      strategy: recordingStrategy({ fail: true }),
+      run: (chat) => chat.run({ message: "x", strategy: "react", reflect: false, userId: "igor" }).catch(() => undefined),
+    },
+    {
+      label: "aborted turn",
+      strategy: recordingStrategy({ delayMs: 20 }),
+      run: (chat) => {
+        const controller = new AbortController();
+        const pending = chat.run({ message: "x", strategy: "react", reflect: false, userId: "igor" }, { signal: controller.signal });
+        controller.abort();
+        return pending.catch(() => undefined);
+      },
+    },
+  ];
+  for (const testCase of cases) {
+    const { reflector, scheduled, release } = deferredReflector();
+    const { chat, close } = memoryChat(testCase.strategy ?? capturingStrategy(), reflector, testCase.withMemories ?? true);
+    try {
+      await testCase.run(chat);
+      assert.deepEqual(scheduled, [], testCase.label);
+    } finally {
+      release();
+      close();
+    }
+  }
+});
+
+test("a reflector that throws while scheduling never changes the turn result", async () => {
+  const { reflector } = deferredReflector({ throwOnSchedule: true });
+  const throwing = memoryChat(capturingStrategy(), reflector);
+  const baseline = memoryChat(capturingStrategy(), deferredReflector().reflector);
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    const result = await throwing.chat.run({ message: "prefiro respostas curtas", strategy: "react", reflect: false, userId: "igor" });
+    const expected = await baseline.chat.run({ message: "prefiro respostas curtas", strategy: "react", reflect: false, userId: "igor" });
+    assert.equal(result.answer, expected.answer);
+    assert.equal(result.metrics.recalledMemories, expected.metrics.recalledMemories);
+  } finally {
+    console.error = originalError;
+    throwing.close();
+    baseline.close();
+  }
+});
+
+test("a turn in which the assistant used forget_preference never schedules a reflection", async () => {
+  const { reflector, scheduled, release } = deferredReflector();
+  const forgettingStrategy: ReasoningStrategy = {
+    name: "react",
+    async run() {
+      return {
+        answer: "Removido.",
+        trace: [
+          { type: "action" as const, tool: "forget_preference", args: { preference: "O usuário prefere respostas curtas" } },
+          { type: "observation" as const, content: '{"removed":true}' },
+          { type: "answer" as const, content: "Removido." },
+        ],
+        metrics: { llmCalls: 2, latencyMs: 1 },
+      };
+    },
+  };
+  const { chat, close } = memoryChat(forgettingStrategy, reflector);
+  try {
+    await chat.run({ message: "tire isso da memória: prefiro respostas curtas", strategy: "react", reflect: false, userId: "igor" });
+    assert.deepEqual(scheduled, []);
+  } finally {
+    release();
+    close();
   }
 });

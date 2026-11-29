@@ -1,6 +1,7 @@
 import express from "express";
 import type { ErrorRequestHandler, Express } from "express";
 import { z } from "zod";
+import { RECALL_LIMIT, userIdSchema } from "../memory/memory-store.ts";
 import {
   ConversationNotFoundError,
   HISTORY_LIMIT,
@@ -14,6 +15,7 @@ const chatRequestSchema = z.object({
   strategy: z.string().trim().default("react"),
   reflect: z.boolean().default(false),
   conversationId: z.uuid().optional(),
+  userId: userIdSchema.optional(),
 });
 
 const traceEventSchema = z.union([
@@ -55,6 +57,7 @@ const chatResultSchema = z.object({
     llmCalls: z.number().int().nonnegative(),
     latencyMs: z.number().nonnegative(),
     historyMessages: z.number().int().min(0).max(HISTORY_LIMIT),
+    recalledMemories: z.number().int().min(0).max(RECALL_LIMIT),
   }),
 });
 

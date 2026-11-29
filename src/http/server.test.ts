@@ -3,6 +3,8 @@ import { createServer } from "node:http";
 import test from "node:test";
 import type { Express } from "express";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
+import { angleFor, angleVector, createTableEmbedder } from "../memory/fake-embedder.ts";
+import { SqliteMemoryStore } from "../memory/memory-store.ts";
 import { createChatService } from "../services/chat.ts";
 import { SqliteConversationStore } from "../store/sqlite-conversation-store.ts";
 import type { ReasoningResult, ReasoningStrategy } from "../agents/types.ts";
@@ -91,7 +93,7 @@ test("POST /chat defaults to react and returns the strategy result shape", async
     assert.match(body.conversationId, UUID);
     assert.deepEqual(
       { answer: body.answer, trace: body.trace, metrics: body.metrics },
-      { ...fakeResult, metrics: { ...fakeResult.metrics, historyMessages: 0 } },
+      { ...fakeResult, metrics: { ...fakeResult.metrics, historyMessages: 0, recalledMemories: 0 } },
     );
     assert.deepEqual(calls, [
       {
@@ -451,5 +453,47 @@ test("POST /chat rejects a malformed conversationId with 400 and an unknown one 
   } finally {
     await close(running.server);
     conversations.close();
+  }
+});
+
+// --- 010: semantic memory over HTTP ---------------------------------------------------------
+
+test("POST /chat validates userId and reports recalledMemories for a user with memories", async () => {
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const conversations = memoryConversations();
+  const memories = new SqliteMemoryStore(
+    ":memory:",
+    createTableEmbedder({ "qual o meu nome?": angleVector(0), "Meu nome é Igor": angleVector(angleFor(0.8)) }),
+  );
+  const app = createChatApp({
+    chatService: createChatService({
+      strategies: new Map([["react", fakeStrategy("react", calls)]]),
+      conversations,
+      memories,
+    }),
+  });
+  const running = await listen(app);
+
+  try {
+    for (const userId of ["", "   ", "x".repeat(129)]) {
+      const invalid = await postChat(running.url, { message: "qual o meu nome?", userId });
+      assert.equal(invalid.status, 400, `userId ${JSON.stringify(userId).slice(0, 20)}`);
+      assert.ok(Array.isArray((await invalid.json()).issues));
+    }
+    assert.equal(calls.length, 0);
+
+    await memories.remember("igor", "Meu nome é Igor");
+    const response = await postChat(running.url, { message: "qual o meu nome?", userId: "igor" });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(body.metrics.recalledMemories, 1);
+    assert.ok((calls[0]?.input as { input: string }).input.includes("Meu nome é Igor"));
+
+    const anonymous = await postChat(running.url, { message: "qual o meu nome?" });
+    assert.equal((await anonymous.json()).metrics.recalledMemories, 0);
+  } finally {
+    await close(running.server);
+    conversations.close();
+    memories.close();
   }
 });

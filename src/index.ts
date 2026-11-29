@@ -1,6 +1,8 @@
 import { createServer } from "node:http";
 import { createStrategyRegistry } from "./agents/index.ts";
 import { createChatApp } from "./http/server.ts";
+import { createLearningReflector } from "./memory/learning-reflector.ts";
+import { SqliteMemoryStore } from "./memory/memory-store.ts";
 import { createChatService } from "./services/chat.ts";
 import { primarySeed } from "./services/seed-data.ts";
 import { SqliteConversationStore } from "./store/sqlite-conversation-store.ts";
@@ -19,7 +21,12 @@ async function startServer(): Promise<void> {
   const store = new SqliteOpsStore();
   // Same OPSPILOT_DB resolution as the ops store: conversations live in the same local database.
   const conversations = new SqliteConversationStore();
+  // Semantic memory: same database; the embedding model loads lazily on the first recall/remember.
+  const memories = new SqliteMemoryStore();
+  // Background learning after each turn with userId (feature 011); uses the default chat model.
+  const reflector = createLearningReflector({ memories });
   const closeStores = (): void => {
+    memories.close();
     conversations.close();
     store.close();
   };
@@ -30,6 +37,8 @@ async function startServer(): Promise<void> {
     const chatService = createChatService({
       strategies: createStrategyRegistry(store),
       conversations,
+      memories,
+      reflector,
     });
     const httpServer = createServer(createChatApp({ chatService }));
     server = httpServer;
@@ -71,6 +80,8 @@ async function startServer(): Promise<void> {
     server.close((serverError) => {
       void (async () => {
         try {
+          // Let a pending learning finish (bounded); one still running afterwards is safely lost.
+          await reflector.drain(2000);
           closeStores();
           if (serverError) {
             throw serverError;
