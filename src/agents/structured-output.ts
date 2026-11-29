@@ -10,7 +10,8 @@ export type StructuredOutputStage =
   | "Plan-and-Execute planner"
   | "Plan-and-Execute executor"
   | "Plan-and-Execute replanner"
-  | "Reflection critic";
+  | "Reflection critic"
+  | "Learning reflector";
 
 function structuredOutput<T extends Record<string, unknown>>(
   model: BaseChatModel,
