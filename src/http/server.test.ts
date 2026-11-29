@@ -93,7 +93,25 @@ test("POST /chat defaults to react and returns the strategy result shape", async
     assert.match(body.conversationId, UUID);
     assert.deepEqual(
       { answer: body.answer, trace: body.trace, metrics: body.metrics },
-      { ...fakeResult, metrics: { ...fakeResult.metrics, historyMessages: 0, recalledMemories: 0 } },
+      {
+        ...fakeResult,
+        metrics: {
+          ...fakeResult.metrics,
+          historyMessages: 0,
+          recalledMemories: 0,
+          promptTokens: null,
+          // "Check alerts" is 12 characters → 3 estimated tokens; the fake reports no fixed parts.
+          contextBreakdown: {
+            method: "chars/4",
+            instructions: 0,
+            tools: 0,
+            memories: 0,
+            history: 0,
+            message: 3,
+            total: 3,
+          },
+        },
+      },
     );
     assert.deepEqual(calls, [
       {
@@ -495,5 +513,133 @@ test("POST /chat validates userId and reports recalledMemories for a user with m
     await close(running.server);
     conversations.close();
     memories.close();
+  }
+});
+
+// --- 012: context token metrics -------------------------------------------------------------
+
+function strategyWithMetrics(metrics: ReasoningResult["metrics"]): ReasoningStrategy {
+  return {
+    name: "react",
+    async run() {
+      return { ...fakeResult, trace: [...fakeResult.trace], metrics: { ...metrics } };
+    },
+  };
+}
+
+test("POST /chat returns the real promptTokens and accepts null", async () => {
+  for (const promptTokens of [42, null]) {
+    const conversations = memoryConversations();
+    const app = createChatApp({
+      chatService: createChatService({
+        strategies: new Map([["react", strategyWithMetrics({ llmCalls: 1, latencyMs: 5, promptTokens })]]),
+        conversations,
+      }),
+    });
+    const running = await listen(app);
+    try {
+      const response = await postChat(running.url, { message: "Check alerts" });
+      const body = await response.json();
+      assert.equal(response.status, 200);
+      assert.equal(body.metrics.promptTokens, promptTokens);
+      assert.equal(body.metrics.llmCalls, 1);
+    } finally {
+      await close(running.server);
+      conversations.close();
+    }
+  }
+});
+
+test("POST /chat error responses carry no metrics", async () => {
+  const conversations = memoryConversations();
+  const app = createChatApp({
+    chatService: createChatService({
+      strategies: new Map([["react", strategyWithMetrics({ llmCalls: 1, latencyMs: 5, promptTokens: 42 })]]),
+      conversations,
+    }),
+  });
+  const running = await listen(app);
+  try {
+    const invalid = await postChat(running.url, { message: "" });
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).metrics, undefined);
+
+    const unknown = await postChat(running.url, {
+      message: "oi",
+      conversationId: "00000000-0000-4000-8000-000000000000",
+    });
+    assert.equal(unknown.status, 404);
+    assert.equal((await unknown.json()).metrics, undefined);
+  } finally {
+    await close(running.server);
+    conversations.close();
+  }
+});
+
+const validBreakdown = {
+  method: "chars/4",
+  instructions: 72,
+  tools: 905,
+  memories: 31,
+  history: 214,
+  message: 12,
+  total: 1234,
+} as const;
+
+function serviceReturning(contextBreakdown: unknown) {
+  return {
+    async run() {
+      return {
+        conversationId: "00000000-0000-4000-8000-000000000001",
+        answer: "ok",
+        trace: [],
+        metrics: {
+          llmCalls: 1,
+          latencyMs: 1,
+          historyMessages: 0,
+          recalledMemories: 0,
+          promptTokens: 1873,
+          contextBreakdown,
+        },
+      };
+    },
+  };
+}
+
+test("POST /chat validates and returns the contextBreakdown", async () => {
+  const running = await listen(createChatApp({ chatService: serviceReturning(validBreakdown) }));
+  try {
+    const response = await postChat(running.url, { message: "Check alerts" });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.metrics.contextBreakdown, validBreakdown);
+    assert.equal(body.metrics.promptTokens, 1873);
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("POST /chat answers 500 for an invalid contextBreakdown", async () => {
+  const { method: _method, ...withoutMethod } = validBreakdown;
+  const invalidBreakdowns = [
+    { ...validBreakdown, tools: -1 },
+    { ...validBreakdown, history: 1.5 },
+    withoutMethod,
+  ];
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    for (const contextBreakdown of invalidBreakdowns) {
+      const running = await listen(createChatApp({ chatService: serviceReturning(contextBreakdown) }));
+      try {
+        const response = await postChat(running.url, { message: "Check alerts" });
+        assert.equal(response.status, 500, JSON.stringify(contextBreakdown));
+        assert.deepEqual(await response.json(), { error: "Chat processing failed" });
+      } finally {
+        await close(running.server);
+      }
+    }
+  } finally {
+    console.error = originalConsoleError;
   }
 });

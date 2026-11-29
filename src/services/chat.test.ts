@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
-import type { ReasoningInput, ReasoningRunContext, ReasoningStrategy } from "../agents/types.ts";
+import type { ReasoningInput, ReasoningResult, ReasoningRunContext, ReasoningStrategy } from "../agents/types.ts";
 import { angleFor, angleVector, createFakeEmbedder, createTableEmbedder } from "../memory/fake-embedder.ts";
 import type { LearningReflector } from "../memory/learning-reflector.ts";
 import { SqliteMemoryStore } from "../memory/memory-store.ts";
 import { SqliteConversationStore } from "../store/sqlite-conversation-store.ts";
+import { formatHistoryBlock } from "../agents/conversation-history.ts";
+import { formatMemoriesBlock } from "../agents/memory-context.ts";
+import { estimateTokens } from "../context/tokens.ts";
 import { ConversationNotFoundError, createChatService, HISTORY_LIMIT } from "./chat.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -507,5 +510,129 @@ test("a turn in which the assistant used forget_preference never schedules a ref
   } finally {
     release();
     close();
+  }
+});
+
+// --- 012: context token metrics -------------------------------------------------------------
+
+/** Answers once with the given strategy metrics and records its input. */
+function metricsStrategy(metrics: ReasoningResult["metrics"]): ReasoningStrategy & { inputs: string[] } {
+  const inputs: string[] = [];
+  return {
+    name: "react",
+    inputs,
+    async run(input: ReasoningInput) {
+      inputs.push(input.input);
+      return { answer: "ok", trace: [{ type: "answer" as const, content: "ok" }], metrics: { ...metrics } };
+    },
+  };
+}
+
+test("the turn reports the strategy's real promptTokens", async () => {
+  const { chat, conversations } = setup(
+    metricsStrategy({ llmCalls: 2, latencyMs: 1, promptTokens: 123 }) as FakeStrategy,
+  );
+  try {
+    const result = await chat.run({ message: "oi", strategy: "react", reflect: false });
+    assert.equal(result.metrics.promptTokens, 123);
+    assert.equal(result.metrics.llmCalls, 2);
+    assert.equal(result.metrics.historyMessages, 0);
+    assert.equal(result.metrics.recalledMemories, 0);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("promptTokens is null when the strategy reports none", async () => {
+  const { chat, conversations } = setup(recordingStrategy());
+  try {
+    const result = await chat.run({ message: "oi", strategy: "react", reflect: false });
+    assert.equal(result.metrics.promptTokens, null);
+    assert.equal(result.metrics.llmCalls, 1);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("contextBreakdown estimates each assembled block and totals them", async () => {
+  const strategy = metricsStrategy({
+    llmCalls: 1,
+    latencyMs: 1,
+    promptTokens: 400,
+    firstCallEstimate: { instructions: 10, tools: 20 },
+  });
+  const conversations = new SqliteConversationStore(":memory:");
+  const memories = new SqliteMemoryStore(":memory:", memoryEmbedder());
+  const chat = createChatService({ strategies: new Map([["react", strategy]]), conversations, memories });
+  try {
+    await memories.remember("igor", "F");
+    const conversationId = await seedConversation(conversations, 2);
+    const history = await conversations.lastMessages(conversationId, HISTORY_LIMIT);
+    const message = "e agora?";
+
+    const result = await chat.run({ message, strategy: "react", reflect: false, userId: "igor", conversationId });
+
+    const recalledBlock = formatMemoriesBlock([
+      { memory: { id: "x", userId: "igor", fact: "F", createdAt: new Date(0) }, score: 1 },
+    ]);
+    const expected = {
+      method: "chars/4",
+      instructions: 10,
+      tools: 20,
+      memories: estimateTokens(recalledBlock),
+      history: estimateTokens(formatHistoryBlock(history)),
+      message: estimateTokens(message),
+    };
+    assert.deepEqual(result.metrics.contextBreakdown, {
+      ...expected,
+      total: expected.instructions + expected.tools + expected.memories + expected.history + expected.message,
+    });
+    assert.ok(result.metrics.contextBreakdown.memories > 0);
+    assert.ok(result.metrics.contextBreakdown.history > 0);
+    assert.equal(result.metrics.promptTokens, 400);
+    // The strategy-internal estimate is folded into the breakdown, not exposed separately.
+    assert.equal("firstCallEstimate" in result.metrics, false);
+  } finally {
+    conversations.close();
+    memories.close();
+  }
+});
+
+test("absent sources are 0 and the breakdown is deterministic", async () => {
+  const { chat, conversations } = setup(recordingStrategy());
+  try {
+    const first = await chat.run({ message: "quais alertas?", strategy: "react", reflect: false });
+    const second = await chat.run({ message: "quais alertas?", strategy: "react", reflect: false });
+    assert.deepEqual(first.metrics.contextBreakdown, {
+      method: "chars/4",
+      instructions: 0,
+      tools: 0,
+      memories: 0,
+      history: 0,
+      message: estimateTokens("quais alertas?"),
+      total: estimateTokens("quais alertas?"),
+    });
+    assert.deepEqual(second.metrics.contextBreakdown, first.metrics.contextBreakdown);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("an invalid strategy estimate falls back to 0 and never fails the turn", async () => {
+  const { chat, conversations } = setup(
+    metricsStrategy({
+      llmCalls: 1,
+      latencyMs: 1,
+      firstCallEstimate: { instructions: Number.NaN, tools: -5 },
+    }) as FakeStrategy,
+  );
+  try {
+    const result = await chat.run({ message: "oi", strategy: "react", reflect: false });
+    assert.equal(result.answer, "ok");
+    assert.equal(result.metrics.contextBreakdown.instructions, 0);
+    assert.equal(result.metrics.contextBreakdown.tools, 0);
+    assert.equal(result.metrics.contextBreakdown.total, result.metrics.contextBreakdown.message);
+  } finally {
+    conversations.close();
   }
 });

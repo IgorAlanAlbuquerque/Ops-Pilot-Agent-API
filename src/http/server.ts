@@ -58,6 +58,18 @@ const chatResultSchema = z.object({
     latencyMs: z.number().nonnegative(),
     historyMessages: z.number().int().min(0).max(HISTORY_LIMIT),
     recalledMemories: z.number().int().min(0).max(RECALL_LIMIT),
+    /** Real count from the provider for the turn's first model call (feature 012). */
+    promptTokens: z.number().int().nonnegative().nullable(),
+    /** chars/4 estimate by source; `method` labels it as an estimate (feature 012). */
+    contextBreakdown: z.object({
+      method: z.literal("chars/4"),
+      instructions: z.number().int().nonnegative(),
+      tools: z.number().int().nonnegative(),
+      memories: z.number().int().nonnegative(),
+      history: z.number().int().nonnegative(),
+      message: z.number().int().nonnegative(),
+      total: z.number().int().nonnegative(),
+    }),
   }),
 });
 

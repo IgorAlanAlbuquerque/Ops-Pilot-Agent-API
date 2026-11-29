@@ -1,5 +1,5 @@
-import { withConversationHistory } from "../agents/conversation-history.ts";
-import { withRecalledMemories } from "../agents/memory-context.ts";
+import { formatHistoryBlock, withConversationHistory } from "../agents/conversation-history.ts";
+import { formatMemoriesBlock, withRecalledMemories } from "../agents/memory-context.ts";
 import { withReflection } from "../agents/reflection.ts";
 import type { ReflectionOptions } from "../agents/reflection.ts";
 import type { StrategyRegistry } from "../agents/index.ts";
@@ -7,7 +7,13 @@ import type { ReasoningMetrics, ReasoningResult } from "../agents/types.ts";
 import type { LearningReflector } from "../memory/learning-reflector.ts";
 import type { MemoryStore, RecalledMemory } from "../memory/memory-store.ts";
 import { createMemoryTools } from "../memory/memory-tools.ts";
-import type { ConversationStore } from "../models/conversation-store.ts";
+import type { ConversationMessage, ConversationStore } from "../models/conversation-store.ts";
+import {
+  buildContextBreakdown,
+  estimateTokens,
+  type ContextBreakdown,
+  type ContextSources,
+} from "../context/tokens.ts";
 
 /** Stored messages (not exchanges) given to the assistant as context. */
 export const HISTORY_LIMIT = 12;
@@ -28,7 +34,14 @@ export interface ChatRunOptions {
 
 export interface ChatResult extends ReasoningResult {
   conversationId: string;
-  metrics: ReasoningMetrics & { historyMessages: number; recalledMemories: number };
+  metrics: ReasoningMetrics & {
+    historyMessages: number;
+    recalledMemories: number;
+    /** Real prompt tokens of the turn's first model call, or null (feature 012). */
+    promptTokens: number | null;
+    /** chars/4 estimate of the assembled context, by source (feature 012). */
+    contextBreakdown: ContextBreakdown;
+  };
 }
 
 export interface ChatService {
@@ -57,6 +70,35 @@ export class ConversationNotFoundError extends Error {
     super(`Conversation not found: ${conversationId}`);
     this.name = "ConversationNotFoundError";
   }
+}
+
+function validEstimate(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * The estimated breakdown of the assembled context (feature 012). The strategy reports its first
+ * call's fixed parts; the blocks this service composed are estimated here from their exact text.
+ * Measurement never fails a turn (FR-009): invalid or failing entries fall back to 0.
+ */
+function contextBreakdownFor(
+  firstCallEstimate: ReasoningMetrics["firstCallEstimate"],
+  recalled: readonly RecalledMemory[],
+  history: readonly ConversationMessage[],
+  message: string,
+): ContextBreakdown {
+  const sources: ContextSources = { instructions: 0, tools: 0, memories: 0, history: 0, message: 0 };
+  try {
+    sources.instructions = validEstimate(firstCallEstimate?.instructions);
+    sources.tools = validEstimate(firstCallEstimate?.tools);
+    sources.memories = estimateTokens(formatMemoriesBlock(recalled));
+    sources.history = estimateTokens(formatHistoryBlock(history));
+    sources.message = estimateTokens(message);
+  } catch {
+    // No prompt content in the log; the entries computed so far are kept.
+    console.error("Context breakdown failed.");
+  }
+  return buildContextBreakdown(sources);
 }
 
 export function createChatService(
@@ -143,13 +185,17 @@ export function createChatService(
         scheduleLearning(request.userId, request.message);
       }
 
+      // The strategy-internal estimate is folded into the breakdown, not exposed on its own.
+      const { firstCallEstimate, ...strategyMetrics } = result.metrics;
       return {
         ...result,
         conversationId,
         metrics: {
-          ...result.metrics,
+          ...strategyMetrics,
           historyMessages: history.length,
           recalledMemories: recalled.length,
+          promptTokens: result.metrics.promptTokens ?? null,
+          contextBreakdown: contextBreakdownFor(firstCallEstimate, recalled, history, request.message),
         },
       };
     },
