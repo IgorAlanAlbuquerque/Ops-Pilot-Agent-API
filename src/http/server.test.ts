@@ -111,6 +111,11 @@ test("POST /chat defaults to react and returns the strategy result shape", async
             message: 3,
             total: 3,
           },
+          contextTrim: {
+            historyMessagesDropped: 0,
+            memoriesDropped: 0,
+            summaryTruncated: false,
+          },
         },
       },
     );
@@ -588,6 +593,12 @@ const validBreakdown = {
   total: 1392,
 } as const;
 
+const validTrim = {
+  historyMessagesDropped: 0,
+  memoriesDropped: 0,
+  summaryTruncated: false,
+} as const;
+
 function serviceReturning(contextBreakdown: unknown) {
   return {
     async run() {
@@ -602,6 +613,7 @@ function serviceReturning(contextBreakdown: unknown) {
           recalledMemories: 0,
           promptTokens: 1873,
           contextBreakdown,
+          contextTrim: validTrim,
         },
       };
     },
@@ -646,6 +658,66 @@ test("POST /chat answers 500 for an invalid contextBreakdown", async () => {
   }
 });
 
+// --- 014: contextTrim -----------------------------------------------------------------------------
+
+function serviceReturningTrim(contextTrim: unknown) {
+  return {
+    async run() {
+      return {
+        conversationId: "00000000-0000-4000-8000-000000000001",
+        answer: "ok",
+        trace: [],
+        metrics: {
+          llmCalls: 1,
+          latencyMs: 1,
+          historyMessages: 0,
+          recalledMemories: 0,
+          promptTokens: 10,
+          contextBreakdown: validBreakdown,
+          contextTrim,
+        },
+      };
+    },
+  };
+}
+
+test("POST /chat validates and returns contextTrim", async () => {
+  const trim = { historyMessagesDropped: 3, memoriesDropped: 1, summaryTruncated: true };
+  const running = await listen(createChatApp({ chatService: serviceReturningTrim(trim) }));
+  try {
+    const response = await postChat(running.url, { message: "Check alerts" });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.metrics.contextTrim, trim);
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("POST /chat answers 500 for a malformed contextTrim", async () => {
+  const invalidTrims = [
+    { historyMessagesDropped: -1, memoriesDropped: 0, summaryTruncated: false },
+    { historyMessagesDropped: 0, memoriesDropped: 1 },
+    { historyMessagesDropped: 0, memoriesDropped: 99, summaryTruncated: false },
+  ];
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    for (const trim of invalidTrims) {
+      const running = await listen(createChatApp({ chatService: serviceReturningTrim(trim) }));
+      try {
+        const response = await postChat(running.url, { message: "Check alerts" });
+        assert.equal(response.status, 500, JSON.stringify(trim));
+        assert.deepEqual(await response.json(), { error: "Chat processing failed" });
+      } finally {
+        await close(running.server);
+      }
+    }
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
 // --- 013: summarize event and unbounded historyMessages -----------------------------------------
 
 function serviceReturningTrace(trace: unknown, historyMessages = 0) {
@@ -662,6 +734,7 @@ function serviceReturningTrace(trace: unknown, historyMessages = 0) {
           recalledMemories: 0,
           promptTokens: 100,
           contextBreakdown: validBreakdown,
+          contextTrim: validTrim,
         },
       };
     },

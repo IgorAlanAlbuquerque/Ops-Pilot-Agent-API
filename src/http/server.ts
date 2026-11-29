@@ -81,6 +81,12 @@ const chatResultSchema = z.object({
       message: z.number().int().nonnegative(),
       total: z.number().int().nonnegative(),
     }),
+    /** What the per-section context limits cut on this turn (feature 014). */
+    contextTrim: z.object({
+      historyMessagesDropped: z.number().int().nonnegative(),
+      memoriesDropped: z.number().int().min(0).max(RECALL_LIMIT),
+      summaryTruncated: z.boolean(),
+    }),
   }),
 });
 

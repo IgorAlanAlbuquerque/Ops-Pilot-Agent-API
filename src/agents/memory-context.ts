@@ -1,5 +1,4 @@
 import type { RecalledMemory } from "../memory/memory-store.ts";
-import type { ReasoningStrategy } from "./types.ts";
 
 const MEMORY_HEADER =
   "Memórias do usuário (fatos duradouros; para esquecer use forget_preference com o texto do fato):";
@@ -18,7 +17,8 @@ export function formatMemoriesBlock(recalled: readonly RecalledMemory[]): string
 
 /**
  * Pure: prepends the recalled memories, verbatim (forget_preference matches by the fact text, so
- * no ids are needed), to the input. Nothing recalled returns the input unchanged.
+ * no ids are needed), to the input. Nothing recalled returns the input unchanged. Used by the
+ * context builder (feature 014) to compose the memories section.
  */
 export function composeInputWithMemories(
   input: string,
@@ -28,17 +28,4 @@ export function composeInputWithMemories(
     return input;
   }
   return `${formatMemoriesBlock(recalled)}\n\n${input}`;
-}
-
-/** Decorator (like withConversationHistory): adds recalled memories by composition. */
-export function withRecalledMemories(
-  strategy: ReasoningStrategy,
-  recalled: readonly RecalledMemory[],
-): ReasoningStrategy {
-  return {
-    name: strategy.name,
-    run(input, context) {
-      return strategy.run({ ...input, input: composeInputWithMemories(input.input, recalled) }, context);
-    },
-  };
 }

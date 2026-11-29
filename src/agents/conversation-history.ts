@@ -1,5 +1,4 @@
 import type { ConversationMessage } from "../models/conversation-store.ts";
-import type { ReasoningStrategy } from "./types.ts";
 
 const HISTORY_HEADER = "Histórico recente da conversa (do mais antigo para o mais recente):";
 const NEW_MESSAGE_HEADER = "Nova mensagem do usuário:";
@@ -19,7 +18,8 @@ export function formatHistoryBlock(history: readonly ConversationMessage[]): str
 
 /**
  * Pure: prepends the conversation history to the new message. An empty history returns the message
- * unchanged, so a new conversation behaves exactly like a stateless request.
+ * unchanged, so a new conversation behaves exactly like a stateless request. Used by the context
+ * builder (feature 014) to compose the recent-history section.
  */
 export function composeInputWithHistory(
   message: string,
@@ -29,20 +29,4 @@ export function composeInputWithHistory(
     return message;
   }
   return `${formatHistoryBlock(history)}\n${message}`;
-}
-
-/**
- * Decorator (like withReflection): adds history by composition, so ReAct, Plan-and-Execute and
- * Reflection need no history-specific changes.
- */
-export function withConversationHistory(
-  strategy: ReasoningStrategy,
-  history: readonly ConversationMessage[],
-): ReasoningStrategy {
-  return {
-    name: strategy.name,
-    run(input, context) {
-      return strategy.run({ ...input, input: composeInputWithHistory(input.input, history) }, context);
-    },
-  };
 }

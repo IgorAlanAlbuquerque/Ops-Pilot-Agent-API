@@ -4,6 +4,7 @@ import { createStrategyRegistry } from "./agents/index.ts";
 import { createChatApp } from "./http/server.ts";
 import { createLearningReflector } from "./memory/learning-reflector.ts";
 import { SqliteMemoryStore } from "./memory/memory-store.ts";
+import { readContextBudgets } from "./context/context-builder.ts";
 import { createChatService } from "./services/chat.ts";
 import { primarySeed } from "./services/seed-data.ts";
 import { SqliteConversationStore } from "./store/sqlite-conversation-store.ts";
@@ -26,6 +27,8 @@ async function startServer(): Promise<void> {
   const memories = new SqliteMemoryStore();
   // Background learning after each turn with userId (feature 011); uses the default chat model.
   const reflector = createLearningReflector({ memories });
+  // Per-section context limits (feature 014), read once from the environment at the edge.
+  const contextBudgets = readContextBudgets(process.env);
   const closeStores = (): void => {
     memories.close();
     conversations.close();
@@ -42,6 +45,7 @@ async function startServer(): Promise<void> {
       reflector,
       // History summarization (feature 013): same provider as the chat, with its own timeout.
       summarizer: createHistorySummarizer(),
+      contextBudgets,
     });
     const httpServer = createServer(createChatApp({ chatService }));
     server = httpServer;
@@ -73,6 +77,10 @@ async function startServer(): Promise<void> {
   });
 
   console.info(`OpsPilot chat API listening on port ${port}.`);
+  console.info(
+    `Context budgets (estimated tokens): summary ${contextBudgets.summary}, ` +
+      `window ${contextBudgets.window}, memories ${contextBudgets.memories}.`,
+  );
 
   let closing = false;
   const shutdown = (): void => {

@@ -1,13 +1,9 @@
-import { formatHistoryBlock, withConversationHistory } from "../agents/conversation-history.ts";
 import {
-  formatSummaryBlock,
   planHistory,
   RECENT_WINDOW,
   SUMMARY_TOKEN_BUDGET,
-  withConversationSummary,
 } from "../agents/conversation-summary.ts";
 import type { HistorySummarizer } from "../agents/history-summarizer.ts";
-import { formatMemoriesBlock, withRecalledMemories } from "../agents/memory-context.ts";
 import { withReflection } from "../agents/reflection.ts";
 import type { ReflectionOptions } from "../agents/reflection.ts";
 import type { StrategyRegistry } from "../agents/index.ts";
@@ -23,11 +19,17 @@ import { createMemoryTools } from "../memory/memory-tools.ts";
 import type { ConversationMessage, ConversationStore } from "../models/conversation-store.ts";
 import {
   buildContextBreakdown,
-  estimateTokens,
   truncateToTokens,
   type ContextBreakdown,
   type ContextSources,
 } from "../context/tokens.ts";
+import {
+  buildContext,
+  DEFAULT_CONTEXT_BUDGETS,
+  type BuiltContext,
+  type ContextBudgets,
+  type ContextTrim,
+} from "../context/context-builder.ts";
 
 export interface ChatRequest {
   message: string;
@@ -54,6 +56,8 @@ export interface ChatResult extends Omit<ReasoningResult, "trace"> {
     promptTokens: number | null;
     /** chars/4 estimate of the assembled context, by source (feature 012). */
     contextBreakdown: ContextBreakdown;
+    /** What the per-section limits cut on this turn (feature 014). */
+    contextTrim: ContextTrim;
   };
 }
 
@@ -71,6 +75,8 @@ export interface ChatServiceDependencies {
   /** Optional: without it, no summary is produced and only the recent window is sent. */
   summarizer?: HistorySummarizer;
   reflectionOptions?: ReflectionOptions;
+  /** Per-section context limits (feature 014); defaults to DEFAULT_CONTEXT_BUDGETS. */
+  contextBudgets?: ContextBudgets;
 }
 
 export class UnknownStrategyError extends Error {
@@ -93,15 +99,12 @@ function validEstimate(value: unknown): number {
 
 /**
  * The estimated breakdown of the assembled context (feature 012). The strategy reports its first
- * call's fixed parts; the blocks this service composed are estimated here from their exact text.
+ * call's fixed parts; the builder reports the estimates of the kept blocks (feature 014).
  * Measurement never fails a turn (FR-009): invalid or failing entries fall back to 0.
  */
 function contextBreakdownFor(
   firstCallEstimate: ReasoningMetrics["firstCallEstimate"],
-  recalled: readonly RecalledMemory[],
-  summary: string | null,
-  history: readonly ConversationMessage[],
-  message: string,
+  estimates: BuiltContext["estimates"],
 ): ContextBreakdown {
   const sources: ContextSources = {
     instructions: 0,
@@ -114,10 +117,10 @@ function contextBreakdownFor(
   try {
     sources.instructions = validEstimate(firstCallEstimate?.instructions);
     sources.tools = validEstimate(firstCallEstimate?.tools);
-    sources.memories = estimateTokens(formatMemoriesBlock(recalled));
-    sources.summary = estimateTokens(formatSummaryBlock(summary));
-    sources.history = estimateTokens(formatHistoryBlock(history));
-    sources.message = estimateTokens(message);
+    sources.memories = validEstimate(estimates.memories);
+    sources.summary = validEstimate(estimates.summary);
+    sources.history = validEstimate(estimates.history);
+    sources.message = validEstimate(estimates.message);
   } catch {
     // No prompt content in the log; the entries computed so far are kept.
     console.error("Context breakdown failed.");
@@ -139,6 +142,7 @@ export function createChatService(
   dependencies: ChatServiceDependencies,
 ): ChatService {
   const { conversations, memories, reflector, summarizer } = dependencies;
+  const contextBudgets = dependencies.contextBudgets ?? DEFAULT_CONTEXT_BUDGETS;
 
   /**
    * Loads the conversation context and, when a full batch has left the recent window, folds that
@@ -274,16 +278,18 @@ export function createChatService(
           ? { extraTools: createMemoryTools(memories, request.userId) }
           : undefined;
 
-      // Composition order of the final prompt: memories → summary → recent history → new message.
       const core = request.reflect
         ? withReflection(baseStrategy, dependencies.reflectionOptions)
         : baseStrategy;
-      const strategy = withConversationHistory(
-        withConversationSummary(withRecalledMemories(core, recalled), summary),
-        history,
+      // The context builder (feature 014) assembles the final prompt in the order
+      // memories → summary → recent history → new message, and applies each section's limit. Every
+      // strategy runs on the same built prompt, so the limits are the same for all of them.
+      const built = buildContext(
+        { message: request.message, summary, history, memories: recalled },
+        contextBudgets,
       );
-      const input = { input: request.message, maxIterations: 10, responseStyle: "structured" as const };
-      const result = await strategy.run(input, runContext);
+      const input = { input: built.prompt, maxIterations: 10, responseStyle: "structured" as const };
+      const result = await core.run(input, runContext);
 
       // Persist only completed turns. A failed run has already thrown; a timed-out one (the HTTP
       // deadline already answered 504) is rejected here before anything is created or stored.
@@ -317,16 +323,12 @@ export function createChatService(
           ...strategyMetrics,
           // Every model call is counted, the summarizer's included (FR-008).
           llmCalls: strategyMetrics.llmCalls + summarizerCalls,
-          historyMessages: history.length,
-          recalledMemories: recalled.length,
+          // The kept counts: what the per-section limits actually sent (feature 014).
+          historyMessages: built.history.length,
+          recalledMemories: built.memories.length,
           promptTokens: result.metrics.promptTokens ?? null,
-          contextBreakdown: contextBreakdownFor(
-            firstCallEstimate,
-            recalled,
-            summary,
-            history,
-            request.message,
-          ),
+          contextBreakdown: contextBreakdownFor(firstCallEstimate, built.estimates),
+          contextTrim: built.trim,
         },
       };
     },

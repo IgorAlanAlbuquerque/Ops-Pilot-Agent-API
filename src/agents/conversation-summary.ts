@@ -1,6 +1,5 @@
 import type { ConversationMessage } from "../models/conversation-store.ts";
 import { SUMMARY_TOKEN_BUDGET } from "../models/conversation-store.ts";
-import type { ReasoningStrategy } from "./types.ts";
 
 export { SUMMARY_TOKEN_BUDGET };
 
@@ -46,26 +45,13 @@ export function formatSummaryBlock(summary: string | null): string {
   return `${SUMMARY_HEADER}\n${summary}`;
 }
 
-/** Pure: prepends the summary block to the input. Without a summary the input is unchanged. */
+/**
+ * Pure: prepends the summary block to the input. Without a summary the input is unchanged. Used by
+ * the context builder (feature 014) to compose the summary section.
+ */
 export function composeInputWithSummary(input: string, summary: string | null): string {
   if (!summary) {
     return input;
   }
   return `${formatSummaryBlock(summary)}\n\n${input}`;
-}
-
-/**
- * Decorator (like withConversationHistory): adds the summary by composition, so ReAct,
- * Plan-and-Execute and Reflection need no summary-specific changes (FR-006).
- */
-export function withConversationSummary(
-  strategy: ReasoningStrategy,
-  summary: string | null,
-): ReasoningStrategy {
-  return {
-    name: strategy.name,
-    run(input, context) {
-      return strategy.run({ ...input, input: composeInputWithSummary(input.input, summary) }, context);
-    },
-  };
 }

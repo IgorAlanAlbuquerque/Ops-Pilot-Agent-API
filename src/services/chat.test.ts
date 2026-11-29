@@ -1164,3 +1164,229 @@ test("a summary stored before a restart is reused without summarizing again", as
     rmSync(directory, { recursive: true });
   }
 });
+
+// --- 014: context builder with per-section budgets ----------------------------------------------
+
+/** A table embedder giving three facts distinct recall scores against the query "pergunta". */
+function scoredMemoryEmbedder() {
+  return createTableEmbedder({
+    FA: angleVector(angleFor(0.9)),
+    FB: angleVector(angleFor(0.5)),
+    FC: angleVector(angleFor(0.7)),
+    pergunta: angleVector(0),
+  });
+}
+
+function memoryBudgetForOneFact(): number {
+  const one = [{ memory: { id: "x", userId: "u", fact: "FA", createdAt: new Date(0) }, score: 0.9 }];
+  return estimateTokens(formatMemoriesBlock(one));
+}
+
+async function seedLongMessages(conversations: SqliteConversationStore, count: number): Promise<string> {
+  const { id } = await conversations.create();
+  for (let index = 1; index <= count; index += 1) {
+    await conversations.append(id, {
+      role: index % 2 === 1 ? "user" : "assistant",
+      content: `mensagem longa da conversa numero ${index} com bastante texto para ocupar espaco`,
+    });
+  }
+  return id;
+}
+
+test("US1: react, plan-and-execute and reflection all receive the same built, bounded prompt", async () => {
+  const budgets = { summary: 30, window: 60, memories: 25 };
+  const prompts: string[] = [];
+  const configs = [
+    { strategy: "react", reflect: false },
+    { strategy: "plan-and-execute", reflect: false },
+    { strategy: "react", reflect: true },
+  ];
+  for (const config of configs) {
+    const sReact = capturingStrategy();
+    const sPlan = capturingStrategy();
+    const conversations = new SqliteConversationStore(":memory:");
+    const memories = new SqliteMemoryStore(":memory:", memoryEmbedder());
+    const chat = createChatService({
+      strategies: new Map([["react", sReact], ["plan-and-execute", sPlan]]),
+      conversations,
+      memories,
+      contextBudgets: budgets,
+      reflectionOptions: {
+        modelFactory: () => new FakeListChatModel({ responses: [JSON.stringify({ approved: true, feedback: "" })] }),
+      },
+    });
+    try {
+      await memories.remember("igor", "F");
+      const id = await seedLongMessages(conversations, 12);
+      const result = await chat.run({
+        message: "qual o meu nome?",
+        strategy: config.strategy,
+        reflect: config.reflect,
+        conversationId: id,
+        userId: "igor",
+      });
+      const used = config.strategy === "react" ? sReact : sPlan;
+      prompts.push(used.runs[0]!.input);
+      assert.ok(result.metrics.contextBreakdown.history <= 60);
+      assert.ok(result.metrics.contextBreakdown.summary <= 30);
+      assert.ok(result.metrics.contextBreakdown.memories <= 25);
+      assert.equal(result.metrics.recalledMemories, 1);
+    } finally {
+      conversations.close();
+      memories.close();
+    }
+  }
+  assert.equal(prompts[0], prompts[1]);
+  assert.equal(prompts[1], prompts[2]);
+  assert.ok(prompts[0]!.endsWith("qual o meu nome?"));
+});
+
+test("US1: with no contextBudgets the defaults apply and a short turn is not cut", async () => {
+  const strategy = recordingStrategy();
+  const { chat, conversations } = setup(strategy);
+  try {
+    const id = await seedConversation(conversations, 4);
+    const result = await chat.run({ message: "nova", strategy: "react", reflect: false, conversationId: id });
+    assert.deepEqual(result.metrics.contextTrim, {
+      historyMessagesDropped: 0,
+      memoriesDropped: 0,
+      summaryTruncated: false,
+    });
+    assert.equal(result.metrics.historyMessages, 4);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("US2: the window limit keeps only the newest messages", async () => {
+  const strategy = recordingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  const id = await seedConversation(conversations, 8);
+  const stored = await conversations.messagesAfter(id, 0);
+  const lastTwo = stored.slice(-2);
+  const windowBudget = estimateTokens(formatHistoryBlock(lastTwo));
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    contextBudgets: { summary: 10_000, window: windowBudget, memories: 10_000 },
+  });
+  try {
+    const result = await chat.run({ message: "nova", strategy: "react", reflect: false, conversationId: id });
+    assert.equal(result.metrics.historyMessages, 2);
+    const input = strategy.inputs[0] ?? "";
+    assert.deepEqual(historyContents(input), ["m7", "m8"]);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("US2: the memory limit keeps only the best-scoring fact", async () => {
+  const strategy = capturingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  const memories = new SqliteMemoryStore(":memory:", scoredMemoryEmbedder());
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    memories,
+    contextBudgets: { summary: 10_000, window: 10_000, memories: memoryBudgetForOneFact() },
+  });
+  try {
+    await memories.remember("igor", "FA");
+    await memories.remember("igor", "FB");
+    await memories.remember("igor", "FC");
+    const result = await chat.run({ message: "pergunta", strategy: "react", reflect: false, userId: "igor" });
+    assert.equal(result.metrics.recalledMemories, 1);
+    const input = strategy.runs[0]?.input ?? "";
+    assert.ok(input.includes("- FA"));
+    assert.ok(!input.includes("- FB") && !input.includes("- FC"));
+  } finally {
+    conversations.close();
+    memories.close();
+  }
+});
+
+test("US2: a tiny window limit does not change the summarization schedule or stored messages", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer({ respond: (input) => `resumo apos ${input.messages.length}` });
+  const conversations = new SqliteConversationStore(":memory:");
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    summarizer: fake,
+    contextBudgets: { summary: 20, window: 30, memories: 20 },
+  });
+  try {
+    const { id } = await conversations.create();
+    const batchTurns: number[] = [];
+    for (let turn = 1; turn <= 30; turn += 1) {
+      const before = fake.calls.length;
+      await chat.run({ message: `pergunta ${turn}`, strategy: "react", reflect: false, conversationId: id });
+      if (fake.calls.length > before) {
+        batchTurns.push(turn);
+      }
+    }
+    assert.deepEqual(batchTurns, [9, 13, 17, 21, 25, 29]);
+    assert.equal(fake.calls.length, 6);
+    assert.equal((await conversations.summary(id))?.coveredCount, 48);
+    assert.equal((await conversations.messagesAfter(id, 0)).length, 60);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("US2: a low summary limit never changes the stored summary", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer();
+  const conversations = new SqliteConversationStore(":memory:");
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    summarizer: fake,
+    contextBudgets: { summary: 10, window: 10_000, memories: 10_000 },
+  });
+  try {
+    const { id } = await conversations.create();
+    await conversations.append(id, { role: "user", content: "decisao: congelar deploys" });
+    for (let index = 2; index <= 16; index += 1) {
+      await conversations.append(id, { role: index % 2 === 1 ? "user" : "assistant", content: `m${index}` });
+    }
+    const result = await chat.run({ message: "o que ja decidimos?", strategy: "react", reflect: false, conversationId: id });
+    assert.equal(result.metrics.contextTrim.summaryTruncated, true);
+    const stored = await conversations.summary(id);
+    assert.ok(stored?.content.includes("congelar deploys"));
+  } finally {
+    conversations.close();
+  }
+});
+
+test("US3: contextTrim reports dropped messages, dropped memories and a shortened summary", async () => {
+  const strategy = capturingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  const memories = new SqliteMemoryStore(":memory:", scoredMemoryEmbedder());
+  const fake = createFakeSummarizer();
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    memories,
+    summarizer: fake,
+    contextBudgets: { summary: 10, window: 40, memories: memoryBudgetForOneFact() },
+  });
+  try {
+    await memories.remember("igor", "FA");
+    await memories.remember("igor", "FB");
+    await memories.remember("igor", "FC");
+    const { id } = await conversations.create();
+    await conversations.append(id, { role: "user", content: "decisao: congelar deploys" });
+    for (let index = 2; index <= 16; index += 1) {
+      await conversations.append(id, { role: index % 2 === 1 ? "user" : "assistant", content: `conteudo da mensagem ${index}` });
+    }
+    const result = await chat.run({ message: "pergunta", strategy: "react", reflect: false, conversationId: id, userId: "igor" });
+    assert.ok(result.metrics.contextTrim.historyMessagesDropped > 0);
+    assert.ok(result.metrics.contextTrim.memoriesDropped > 0);
+    assert.equal(result.metrics.contextTrim.summaryTruncated, true);
+    assert.equal(result.metrics.historyMessages + result.metrics.contextTrim.historyMessagesDropped, 8);
+  } finally {
+    conversations.close();
+    memories.close();
+  }
+});

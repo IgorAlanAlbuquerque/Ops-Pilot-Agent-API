@@ -7,9 +7,7 @@ import {
   planHistory,
   RECENT_WINDOW,
   SUMMARY_BATCH,
-  withConversationSummary,
 } from "./conversation-summary.ts";
-import type { ReasoningInput, ReasoningResult, ReasoningStrategy } from "./types.ts";
 
 function messages(count: number): ConversationMessage[] {
   return Array.from({ length: count }, (_, index) => ({
@@ -77,33 +75,4 @@ test("composeInputWithSummary puts the summary before the input, or changes noth
   assert.ok(composed.indexOf("INC-42") < composed.indexOf("nova mensagem"));
   assert.ok(composed.endsWith("nova mensagem"));
   assert.ok(composed.startsWith(formatSummaryBlock("Fatos: INC-42 aberto.")));
-});
-
-function capturing(): ReasoningStrategy & { inputs: string[] } {
-  const inputs: string[] = [];
-  return {
-    name: "react",
-    inputs,
-    async run(input: ReasoningInput): Promise<ReasoningResult> {
-      inputs.push(input.input);
-      return { answer: "ok", trace: [], metrics: { llmCalls: 1, latencyMs: 1 } };
-    },
-  };
-}
-
-test("withConversationSummary composes the input and keeps the strategy name", async () => {
-  const strategy = capturing();
-  const decorated = withConversationSummary(strategy, "Pendências: confirmar provedor.");
-  assert.equal(decorated.name, "react");
-
-  await decorated.run({ input: "e agora?", maxIterations: 10, responseStyle: "structured" });
-  assert.equal(strategy.inputs[0], composeInputWithSummary("e agora?", "Pendências: confirmar provedor."));
-
-  const untouched = capturing();
-  await withConversationSummary(untouched, null).run({
-    input: "e agora?",
-    maxIterations: 10,
-    responseStyle: "structured",
-  });
-  assert.equal(untouched.inputs[0], "e agora?");
 });
