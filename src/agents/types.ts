@@ -77,6 +77,21 @@ export type TraceEvent =
 
 export type ReasoningTraceEvent = TraceEvent;
 
+/**
+ * Chat-level event (feature 013): the turn folded a batch of older messages into the conversation
+ * summary. Strategies never emit it, so it stays out of `TraceEvent`/`ReasoningTraceEvent` and the
+ * arena's formatter, the bench and the MCP server need no change.
+ */
+export interface SummarizeTraceEvent {
+  type: "summarize";
+  /** The summary's new covered_count: how many of the oldest messages it now covers. */
+  coveredMessages: number;
+  /** The size of the batch folded in on this turn. */
+  summarizedMessages: number;
+  /** The stored summary text. */
+  content: string;
+}
+
 export interface ReasoningMetrics {
   llmCalls: number;
   latencyMs: number;

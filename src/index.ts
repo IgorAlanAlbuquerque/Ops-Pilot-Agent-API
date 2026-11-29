@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { createHistorySummarizer } from "./agents/history-summarizer.ts";
 import { createStrategyRegistry } from "./agents/index.ts";
 import { createChatApp } from "./http/server.ts";
 import { createLearningReflector } from "./memory/learning-reflector.ts";
@@ -39,6 +40,8 @@ async function startServer(): Promise<void> {
       conversations,
       memories,
       reflector,
+      // History summarization (feature 013): same provider as the chat, with its own timeout.
+      summarizer: createHistorySummarizer(),
     });
     const httpServer = createServer(createChatApp({ chatService }));
     server = httpServer;

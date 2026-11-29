@@ -14,6 +14,33 @@ export function estimateTokens(text: string): number {
   return Math.floor([...text].length / CHARS_PER_TOKEN);
 }
 
+/**
+ * Pure: the trimmed text, cut so that `estimateTokens(result) <= maxTokens` (feature 013, FR-005).
+ * A text already within budget is only trimmed. A longer one keeps `maxTokens * 4 - 1` code points,
+ * cut back to the last whitespace in the final 20% when there is one, plus an ellipsis.
+ */
+export function truncateToTokens(text: string, maxTokens: number): string {
+  const trimmed = text.trim();
+  if (maxTokens <= 0) {
+    return "";
+  }
+  if (estimateTokens(trimmed) <= maxTokens) {
+    return trimmed;
+  }
+  // The ellipsis is one code point, so the budget leaves maxTokens * 4 - 1 for the text itself.
+  const limit = maxTokens * CHARS_PER_TOKEN - 1;
+  const kept = [...trimmed].slice(0, limit);
+  const threshold = Math.floor(limit * 0.8);
+  let cut = kept.length;
+  for (let index = kept.length - 1; index >= threshold; index -= 1) {
+    if (/\s/u.test(kept[index] ?? "")) {
+      cut = index;
+      break;
+    }
+  }
+  return `${kept.slice(0, cut).join("").trimEnd()}…`;
+}
+
 function validCount(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
@@ -89,6 +116,8 @@ export interface ContextBreakdown {
   instructions: number;
   tools: number;
   memories: number;
+  /** The persisted summary of the messages that left the recent window (feature 013). */
+  summary: number;
   history: number;
   message: number;
   total: number;
@@ -98,14 +127,15 @@ export type ContextSources = Omit<ContextBreakdown, "method" | "total">;
 
 /** Pure: every source is present and `total` is always their sum. */
 export function buildContextBreakdown(parts: ContextSources): ContextBreakdown {
-  const { instructions, tools, memories, history, message } = parts;
+  const { instructions, tools, memories, summary, history, message } = parts;
   return {
     method: "chars/4",
     instructions,
     tools,
     memories,
+    summary,
     history,
     message,
-    total: instructions + tools + memories + history + message,
+    total: instructions + tools + memories + summary + history + message,
   };
 }

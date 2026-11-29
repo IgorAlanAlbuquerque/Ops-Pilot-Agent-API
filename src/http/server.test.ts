@@ -106,6 +106,7 @@ test("POST /chat defaults to react and returns the strategy result shape", async
             instructions: 0,
             tools: 0,
             memories: 0,
+            summary: 0,
             history: 0,
             message: 3,
             total: 3,
@@ -581,9 +582,10 @@ const validBreakdown = {
   instructions: 72,
   tools: 905,
   memories: 31,
+  summary: 158,
   history: 214,
   message: 12,
-  total: 1234,
+  total: 1392,
 } as const;
 
 function serviceReturning(contextBreakdown: unknown) {
@@ -634,6 +636,75 @@ test("POST /chat answers 500 for an invalid contextBreakdown", async () => {
       try {
         const response = await postChat(running.url, { message: "Check alerts" });
         assert.equal(response.status, 500, JSON.stringify(contextBreakdown));
+        assert.deepEqual(await response.json(), { error: "Chat processing failed" });
+      } finally {
+        await close(running.server);
+      }
+    }
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+// --- 013: summarize event and unbounded historyMessages -----------------------------------------
+
+function serviceReturningTrace(trace: unknown, historyMessages = 0) {
+  return {
+    async run() {
+      return {
+        conversationId: "00000000-0000-4000-8000-000000000001",
+        answer: "ok",
+        trace,
+        metrics: {
+          llmCalls: 2,
+          latencyMs: 1,
+          historyMessages,
+          recalledMemories: 0,
+          promptTokens: 100,
+          contextBreakdown: validBreakdown,
+        },
+      };
+    },
+  };
+}
+
+const validSummarizeEvent = {
+  type: "summarize",
+  coveredMessages: 16,
+  summarizedMessages: 8,
+  content: "Decisões: congelar deploys; Pendências: confirmar provedor.",
+} as const;
+
+test("POST /chat returns a summarize event and accepts a history above the window", async () => {
+  const running = await listen(
+    createChatApp({ chatService: serviceReturningTrace([validSummarizeEvent, { type: "answer", content: "ok" }], 15) }),
+  );
+  try {
+    const response = await postChat(running.url, { message: "Check alerts" });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.trace[0], validSummarizeEvent);
+    assert.equal(body.metrics.historyMessages, 15);
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("POST /chat answers 500 for a malformed summarize event", async () => {
+  const invalidEvents = [
+    { ...validSummarizeEvent, coveredMessages: 0 },
+    { ...validSummarizeEvent, summarizedMessages: -8 },
+    { ...validSummarizeEvent, content: "" },
+    { type: "summarize", coveredMessages: 8 },
+  ];
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    for (const event of invalidEvents) {
+      const running = await listen(createChatApp({ chatService: serviceReturningTrace([event]) }));
+      try {
+        const response = await postChat(running.url, { message: "Check alerts" });
+        assert.equal(response.status, 500, JSON.stringify(event));
         assert.deepEqual(await response.json(), { error: "Chat processing failed" });
       } finally {
         await close(running.server);

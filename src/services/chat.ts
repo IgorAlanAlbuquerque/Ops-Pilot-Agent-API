@@ -1,9 +1,22 @@
 import { formatHistoryBlock, withConversationHistory } from "../agents/conversation-history.ts";
+import {
+  formatSummaryBlock,
+  planHistory,
+  RECENT_WINDOW,
+  SUMMARY_TOKEN_BUDGET,
+  withConversationSummary,
+} from "../agents/conversation-summary.ts";
+import type { HistorySummarizer } from "../agents/history-summarizer.ts";
 import { formatMemoriesBlock, withRecalledMemories } from "../agents/memory-context.ts";
 import { withReflection } from "../agents/reflection.ts";
 import type { ReflectionOptions } from "../agents/reflection.ts";
 import type { StrategyRegistry } from "../agents/index.ts";
-import type { ReasoningMetrics, ReasoningResult } from "../agents/types.ts";
+import type {
+  ReasoningMetrics,
+  ReasoningResult,
+  ReasoningTraceEvent,
+  SummarizeTraceEvent,
+} from "../agents/types.ts";
 import type { LearningReflector } from "../memory/learning-reflector.ts";
 import type { MemoryStore, RecalledMemory } from "../memory/memory-store.ts";
 import { createMemoryTools } from "../memory/memory-tools.ts";
@@ -11,12 +24,10 @@ import type { ConversationMessage, ConversationStore } from "../models/conversat
 import {
   buildContextBreakdown,
   estimateTokens,
+  truncateToTokens,
   type ContextBreakdown,
   type ContextSources,
 } from "../context/tokens.ts";
-
-/** Stored messages (not exchanges) given to the assistant as context. */
-export const HISTORY_LIMIT = 12;
 
 export interface ChatRequest {
   message: string;
@@ -32,8 +43,10 @@ export interface ChatRunOptions {
   signal?: AbortSignal;
 }
 
-export interface ChatResult extends ReasoningResult {
+export interface ChatResult extends Omit<ReasoningResult, "trace"> {
   conversationId: string;
+  /** The strategy's trace, preceded by a `summarize` event when this turn built a summary. */
+  trace: Array<ReasoningTraceEvent | SummarizeTraceEvent>;
   metrics: ReasoningMetrics & {
     historyMessages: number;
     recalledMemories: number;
@@ -55,6 +68,8 @@ export interface ChatServiceDependencies {
   memories?: MemoryStore;
   /** Optional: learns durable facts from the user's message in the background after each turn. */
   reflector?: LearningReflector;
+  /** Optional: without it, no summary is produced and only the recent window is sent. */
+  summarizer?: HistorySummarizer;
   reflectionOptions?: ReflectionOptions;
 }
 
@@ -84,14 +99,23 @@ function validEstimate(value: unknown): number {
 function contextBreakdownFor(
   firstCallEstimate: ReasoningMetrics["firstCallEstimate"],
   recalled: readonly RecalledMemory[],
+  summary: string | null,
   history: readonly ConversationMessage[],
   message: string,
 ): ContextBreakdown {
-  const sources: ContextSources = { instructions: 0, tools: 0, memories: 0, history: 0, message: 0 };
+  const sources: ContextSources = {
+    instructions: 0,
+    tools: 0,
+    memories: 0,
+    summary: 0,
+    history: 0,
+    message: 0,
+  };
   try {
     sources.instructions = validEstimate(firstCallEstimate?.instructions);
     sources.tools = validEstimate(firstCallEstimate?.tools);
     sources.memories = estimateTokens(formatMemoriesBlock(recalled));
+    sources.summary = estimateTokens(formatSummaryBlock(summary));
     sources.history = estimateTokens(formatHistoryBlock(history));
     sources.message = estimateTokens(message);
   } catch {
@@ -101,10 +125,99 @@ function contextBreakdownFor(
   return buildContextBreakdown(sources);
 }
 
+/** The conversation context of one turn: the summary to send plus the word-for-word messages. */
+interface HistoryContext {
+  summary: string | null;
+  verbatim: ConversationMessage[];
+  /** Set only when this turn stored a new summary (FR-007). */
+  event?: SummarizeTraceEvent;
+  /** Summarizer calls attempted on this turn, including the failed ones (FR-008). */
+  summarizerCalls: number;
+}
+
 export function createChatService(
   dependencies: ChatServiceDependencies,
 ): ChatService {
-  const { conversations, memories, reflector } = dependencies;
+  const { conversations, memories, reflector, summarizer } = dependencies;
+
+  /**
+   * Loads the conversation context and, when a full batch has left the recent window, folds that
+   * batch into the persisted summary (feature 013). Without a summarizer only the recent window is
+   * sent, so the context stays bounded.
+   */
+  async function buildHistory(
+    conversationId: string,
+    signal: AbortSignal | undefined,
+  ): Promise<HistoryContext> {
+    const stored = await conversations.summary(conversationId);
+    const unsummarized = await conversations.messagesAfter(
+      conversationId,
+      stored?.coveredUntilMessageId ?? 0,
+    );
+    if (!summarizer) {
+      return {
+        summary: stored?.content ?? null,
+        verbatim: unsummarized.slice(-RECENT_WINDOW),
+        summarizerCalls: 0,
+      };
+    }
+
+    const plan = planHistory(unsummarized);
+    const batch = plan.batch;
+    if (!batch) {
+      return { summary: stored?.content ?? null, verbatim: plan.verbatim, summarizerCalls: 0 };
+    }
+
+    try {
+      // One call per batch, merging the previous summary with it (FR-003, FR-004).
+      const merged = await summarizer.summarize(
+        { previous: stored?.content ?? null, messages: batch },
+        { signal },
+      );
+      const content = truncateToTokens(merged, SUMMARY_TOKEN_BUDGET);
+      if (content === "") {
+        throw new Error("The summarizer returned a blank summary.");
+      }
+      const coveredCount = (stored?.coveredCount ?? 0) + batch.length;
+      const saved = await conversations.saveSummary(conversationId, {
+        content,
+        coveredCount,
+        coveredUntilMessageId: batch[batch.length - 1]?.id ?? 0,
+      });
+      if (!saved) {
+        // Another turn stored an equal or newer summary first (FR-011). Reload, so the summary and
+        // the verbatim messages still partition the conversation, and claim no event.
+        return { ...(await reloadHistory(conversationId)), summarizerCalls: 1 };
+      }
+      return {
+        summary: content,
+        verbatim: plan.verbatim,
+        event: {
+          type: "summarize",
+          coveredMessages: coveredCount,
+          summarizedMessages: batch.length,
+          content,
+        },
+        summarizerCalls: 1,
+      };
+    } catch (error) {
+      // Summarization never fails a turn (FR-010): keep the previous summary, send every
+      // unsummarized message word for word, and retry the same batch on a later turn. The log
+      // carries no conversation content.
+      console.error("History summarization failed.", error);
+      return { summary: stored?.content ?? null, verbatim: [...unsummarized], summarizerCalls: 1 };
+    }
+  }
+
+  /** Reads the summary and the messages it does not cover, with no summarization. */
+  async function reloadHistory(conversationId: string): Promise<HistoryContext> {
+    const stored = await conversations.summary(conversationId);
+    const unsummarized = await conversations.messagesAfter(
+      conversationId,
+      stored?.coveredUntilMessageId ?? 0,
+    );
+    return { summary: stored?.content ?? null, verbatim: unsummarized, summarizerCalls: 0 };
+  }
 
   /**
    * Background learning (feature 011): fire-and-forget, after the turn is stored. Never awaited and
@@ -145,9 +258,14 @@ export function createChatService(
       }
 
       // History is read before the new message is stored, so it never includes the current turn.
-      const history = request.conversationId
-        ? await conversations.lastMessages(request.conversationId, HISTORY_LIMIT)
-        : [];
+      const {
+        summary,
+        verbatim: history,
+        event: summarizeEvent,
+        summarizerCalls,
+      }: HistoryContext = request.conversationId
+        ? await buildHistory(request.conversationId, options.signal)
+        : { summary: null, verbatim: [], summarizerCalls: 0 };
       // Recall uses the raw message (not the composed prompt) and only runs for a known user.
       const recalled = request.userId !== undefined ? await safeRecall(request.userId, request.message) : [];
       // Memory tools are bound to this request's user by the server; the model never chooses it.
@@ -156,11 +274,14 @@ export function createChatService(
           ? { extraTools: createMemoryTools(memories, request.userId) }
           : undefined;
 
-      // Composition order of the final prompt: memories → recent history → new message.
+      // Composition order of the final prompt: memories → summary → recent history → new message.
       const core = request.reflect
         ? withReflection(baseStrategy, dependencies.reflectionOptions)
         : baseStrategy;
-      const strategy = withConversationHistory(withRecalledMemories(core, recalled), history);
+      const strategy = withConversationHistory(
+        withConversationSummary(withRecalledMemories(core, recalled), summary),
+        history,
+      );
       const input = { input: request.message, maxIterations: 10, responseStyle: "structured" as const };
       const result = await strategy.run(input, runContext);
 
@@ -190,12 +311,22 @@ export function createChatService(
       return {
         ...result,
         conversationId,
+        // The summarize event happened before the strategy ran, so it comes first (FR-007).
+        trace: summarizeEvent ? [summarizeEvent, ...result.trace] : result.trace,
         metrics: {
           ...strategyMetrics,
+          // Every model call is counted, the summarizer's included (FR-008).
+          llmCalls: strategyMetrics.llmCalls + summarizerCalls,
           historyMessages: history.length,
           recalledMemories: recalled.length,
           promptTokens: result.metrics.promptTokens ?? null,
-          contextBreakdown: contextBreakdownFor(firstCallEstimate, recalled, history, request.message),
+          contextBreakdown: contextBreakdownFor(
+            firstCallEstimate,
+            recalled,
+            summary,
+            history,
+            request.message,
+          ),
         },
       };
     },

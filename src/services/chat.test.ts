@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import type { ReasoningInput, ReasoningResult, ReasoningRunContext, ReasoningStrategy } from "../agents/types.ts";
@@ -9,7 +12,15 @@ import { SqliteConversationStore } from "../store/sqlite-conversation-store.ts";
 import { formatHistoryBlock } from "../agents/conversation-history.ts";
 import { formatMemoriesBlock } from "../agents/memory-context.ts";
 import { estimateTokens } from "../context/tokens.ts";
-import { ConversationNotFoundError, createChatService, HISTORY_LIMIT } from "./chat.ts";
+import { createFakeSummarizer } from "../agents/fake-summarizer.ts";
+import {
+  formatSummaryBlock,
+  RECENT_WINDOW,
+  SUMMARY_TOKEN_BUDGET,
+} from "../agents/conversation-summary.ts";
+import type { HistorySummarizer } from "../agents/history-summarizer.ts";
+import type { ConversationStore } from "../models/conversation-store.ts";
+import { ConversationNotFoundError, createChatService, type ChatService } from "./chat.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -188,19 +199,22 @@ test("with reflection only the final answer is stored", async () => {
 
 // --- US2: bounded window ------------------------------------------------------
 
-test("only the 12 most recent stored messages are sent, oldest first", async () => {
+test("without a summarizer only the recent window is sent, oldest first", async () => {
   const strategy = recordingStrategy();
   const { chat, conversations } = setup(strategy);
   try {
-    assert.equal(HISTORY_LIMIT, 12);
+    assert.equal(RECENT_WINDOW, 8);
 
     const longId = await seedConversation(conversations, 20);
     const long = await chat.run({ message: "nova", strategy: "react", reflect: false, conversationId: longId });
     const longInput = strategy.inputs[0] ?? "";
-    assert.equal(long.metrics.historyMessages, 12);
-    assert.ok(longInput.includes(": m9\n") && longInput.includes(": m20\n"));
-    assert.ok(!longInput.includes(": m8\n") && !longInput.includes(": m1\n"));
-    assert.ok(longInput.indexOf(": m9\n") < longInput.indexOf(": m20\n"));
+    assert.equal(long.metrics.historyMessages, 8);
+    assert.ok(longInput.includes(": m13\n") && longInput.includes(": m20\n"));
+    assert.ok(!longInput.includes(": m12\n") && !longInput.includes(": m1\n"));
+    assert.ok(longInput.indexOf(": m13\n") < longInput.indexOf(": m20\n"));
+    // No summarizer: nothing is summarized and no summary is stored.
+    assert.equal(await conversations.summary(longId), null);
+    assert.equal(long.metrics.contextBreakdown.summary, 0);
 
     const shortId = await seedConversation(conversations, 5);
     const short = await chat.run({ message: "nova", strategy: "react", reflect: false, conversationId: shortId });
@@ -567,7 +581,7 @@ test("contextBreakdown estimates each assembled block and totals them", async ()
   try {
     await memories.remember("igor", "F");
     const conversationId = await seedConversation(conversations, 2);
-    const history = await conversations.lastMessages(conversationId, HISTORY_LIMIT);
+    const history = await conversations.lastMessages(conversationId, RECENT_WINDOW);
     const message = "e agora?";
 
     const result = await chat.run({ message, strategy: "react", reflect: false, userId: "igor", conversationId });
@@ -580,12 +594,19 @@ test("contextBreakdown estimates each assembled block and totals them", async ()
       instructions: 10,
       tools: 20,
       memories: estimateTokens(recalledBlock),
+      summary: 0,
       history: estimateTokens(formatHistoryBlock(history)),
       message: estimateTokens(message),
     };
     assert.deepEqual(result.metrics.contextBreakdown, {
       ...expected,
-      total: expected.instructions + expected.tools + expected.memories + expected.history + expected.message,
+      total:
+        expected.instructions +
+        expected.tools +
+        expected.memories +
+        expected.summary +
+        expected.history +
+        expected.message,
     });
     assert.ok(result.metrics.contextBreakdown.memories > 0);
     assert.ok(result.metrics.contextBreakdown.history > 0);
@@ -608,6 +629,7 @@ test("absent sources are 0 and the breakdown is deterministic", async () => {
       instructions: 0,
       tools: 0,
       memories: 0,
+      summary: 0,
       history: 0,
       message: estimateTokens("quais alertas?"),
       total: estimateTokens("quais alertas?"),
@@ -634,5 +656,511 @@ test("an invalid strategy estimate falls back to 0 and never fails the turn", as
     assert.equal(result.metrics.contextBreakdown.total, result.metrics.contextBreakdown.message);
   } finally {
     conversations.close();
+  }
+});
+
+// --- 013: history summarization -----------------------------------------------------------------
+
+function setupWithSummarizer(
+  strategy: ReasoningStrategy,
+  summarizer: HistorySummarizer,
+  conversations = new SqliteConversationStore(":memory:"),
+) {
+  return {
+    chat: createChatService({ strategies: new Map([["react", strategy]]), conversations, summarizer }),
+    conversations,
+  };
+}
+
+/** The history lines of a composed prompt: "Usuário: mN" / "Assistente: mN". */
+function historyContents(input: string): string[] {
+  return [...input.matchAll(/^(?:Usuário|Assistente): (m\d+)$/gmu)].map((match) => match[1] ?? "");
+}
+
+test("a batch that left the window becomes a summary that keeps the early decision", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer();
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  try {
+    const { id: conversationId } = await conversations.create();
+    await conversations.append(conversationId, { role: "user", content: "decisão: congelar deploys" });
+    for (let index = 2; index <= 16; index += 1) {
+      await conversations.append(conversationId, {
+        role: index % 2 === 1 ? "user" : "assistant",
+        content: `m${index}`,
+      });
+    }
+
+    const result = await chat.run({
+      message: "o que já decidimos?",
+      strategy: "react",
+      reflect: false,
+      conversationId,
+    });
+
+    // One call, with the oldest 8 messages and no previous summary.
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0]?.previous, null);
+    assert.equal(fake.calls[0]?.messages.length, 8);
+    assert.equal(fake.calls[0]?.messages[0]?.content, "decisão: congelar deploys");
+    assert.equal(fake.calls[0]?.messages[7]?.content, "m8");
+
+    // Stored, covering the oldest 8 messages.
+    const stored = await conversations.summary(conversationId);
+    assert.equal(stored?.coveredCount, 8);
+    assert.ok(stored?.content.includes("congelar deploys"));
+
+    // The decision reaches the context through the summary (SC-003); only m9..m16 stay verbatim.
+    const input = strategy.inputs[0] ?? "";
+    assert.ok(input.includes("congelar deploys"));
+    assert.ok(input.includes(formatSummaryBlock(stored?.content ?? "")));
+    assert.deepEqual(historyContents(input), ["m9", "m10", "m11", "m12", "m13", "m14", "m15", "m16"]);
+    assert.equal(result.metrics.historyMessages, 8);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("a conversation below the threshold is never summarized", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer();
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  try {
+    for (const count of [5, 15]) {
+      const conversationId = await seedConversation(conversations, count);
+      const result = await chat.run({ message: "e agora?", strategy: "react", reflect: false, conversationId });
+
+      assert.equal(fake.calls.length, 0, `count ${count}`);
+      assert.equal(await conversations.summary(conversationId), null, `count ${count}`);
+      assert.equal(result.metrics.contextBreakdown.summary, 0, `count ${count}`);
+      assert.equal(result.metrics.historyMessages, count, `count ${count}`);
+      // Every stored message is still verbatim (clarification Q1 → A).
+      assert.equal(historyContents(strategy.inputs.at(-1) ?? "").length, count, `count ${count}`);
+    }
+  } finally {
+    conversations.close();
+  }
+});
+
+test("the context order is memories, then summary, then history, then the new message", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer({ respond: () => "RESUMO-MESCLADO" });
+  const conversations = new SqliteConversationStore(":memory:");
+  const memories = new SqliteMemoryStore(":memory:", memoryEmbedder());
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    memories,
+    summarizer: fake,
+  });
+  try {
+    await memories.remember("igor", "F");
+    const conversationId = await seedConversation(conversations, 16);
+
+    await chat.run({ message: "e agora?", strategy: "react", reflect: false, userId: "igor", conversationId });
+
+    const input = strategy.inputs[0] ?? "";
+    const positions = [
+      input.indexOf("F"),
+      input.indexOf("RESUMO-MESCLADO"),
+      input.indexOf("m9"),
+      input.lastIndexOf("e agora?"),
+    ];
+    assert.ok(positions.every((position) => position >= 0), `all blocks present: ${positions.join()}`);
+    assert.deepEqual([...positions].sort((a, b) => a - b), positions, "memories → summary → history → message");
+  } finally {
+    conversations.close();
+    memories.close();
+  }
+});
+
+test("contextBreakdown.summary estimates the summary block and is part of the total", async () => {
+  const strategy = metricsStrategy({ llmCalls: 1, latencyMs: 1, promptTokens: 400 });
+  const fake = createFakeSummarizer({ respond: () => "Decisões: congelar deploys; Pendências: provedor." });
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  try {
+    const conversationId = await seedConversation(conversations, 16);
+    const result = await chat.run({ message: "e agora?", strategy: "react", reflect: false, conversationId });
+
+    const stored = await conversations.summary(conversationId);
+    const breakdown = result.metrics.contextBreakdown;
+    assert.equal(breakdown.summary, estimateTokens(formatSummaryBlock(stored?.content ?? null)));
+    assert.ok(breakdown.summary > 0);
+    assert.equal(
+      breakdown.total,
+      breakdown.instructions +
+        breakdown.tools +
+        breakdown.memories +
+        breakdown.summary +
+        breakdown.history +
+        breakdown.message,
+    );
+    // Only the strategy's own first call is the real count (feature 012 is unchanged).
+    assert.equal(result.metrics.promptTokens, 400);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("a stored summary is reused on later turns without summarizing again", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer({ respond: () => "RESUMO" });
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  try {
+    const conversationId = await seedConversation(conversations, 16);
+    await chat.run({ message: "primeira", strategy: "react", reflect: false, conversationId });
+    assert.equal(fake.calls.length, 1);
+
+    const second = await chat.run({ message: "segunda", strategy: "react", reflect: false, conversationId });
+
+    // The first turn stored 2 more messages: 10 unsummarized, still below window + batch.
+    assert.equal(fake.calls.length, 1);
+    assert.equal(second.metrics.historyMessages, 10);
+    assert.ok((strategy.inputs[1] ?? "").includes("RESUMO"));
+    assert.ok(second.metrics.contextBreakdown.summary > 0);
+    assert.equal((await conversations.summary(conversationId))?.coveredCount, 8);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("an over-budget summary is cut to the budget before it is stored", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer({ respond: () => "palavra ".repeat(400) });
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  try {
+    const conversationId = await seedConversation(conversations, 16);
+    await chat.run({ message: "e agora?", strategy: "react", reflect: false, conversationId });
+
+    const stored = await conversations.summary(conversationId);
+    assert.ok(stored !== null);
+    assert.ok(estimateTokens(stored.content) <= SUMMARY_TOKEN_BUDGET);
+    assert.ok(stored.content.endsWith("…"));
+  } finally {
+    conversations.close();
+  }
+});
+
+// --- 013 US2: cadence, event, failures ----------------------------------------------------------
+
+/** The summarize event of a turn, if the turn produced one. */
+function summarizeEvent(result: Awaited<ReturnType<ChatService["run"]>>) {
+  return result.trace.find((event) => event.type === "summarize");
+}
+
+test("30 turns summarize only when a batch of 8 leaves the window", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer({ respond: (input) => `resumo após ${input.messages.length}` });
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  try {
+    const { id: conversationId } = await conversations.create();
+    const batchTurns: number[] = [];
+    const historySizes: number[] = [];
+
+    for (let turn = 1; turn <= 30; turn += 1) {
+      const callsBefore = fake.calls.length;
+      const storedBefore = (await conversations.messagesAfter(conversationId, 0)).length;
+      const result = await chat.run({
+        message: `pergunta ${turn}`,
+        strategy: "react",
+        reflect: false,
+        conversationId,
+      });
+      historySizes.push(result.metrics.historyMessages);
+      const event = summarizeEvent(result);
+      if (fake.calls.length > callsBefore) {
+        batchTurns.push(turn);
+        assert.ok(event !== undefined, `turn ${turn} has a summarize event`);
+      } else {
+        assert.equal(event, undefined, `turn ${turn} has no summarize event`);
+      }
+
+      // Partition (SC-004): everything stored before the turn is either summarized or verbatim.
+      const covered = (await conversations.summary(conversationId))?.coveredCount ?? 0;
+      assert.equal(covered + result.metrics.historyMessages, storedBefore, `turn ${turn} partition`);
+    }
+
+    // SC-001: 6 calls, on the turns where a full batch has left the window.
+    assert.deepEqual(batchTurns, [9, 13, 17, 21, 25, 29]);
+    assert.equal(fake.calls.length, 6);
+    assert.deepEqual(historySizes.slice(0, 10), [0, 2, 4, 6, 8, 10, 12, 14, 8, 10]);
+    assert.ok(historySizes.every((size) => size <= 15), "the verbatim window never exceeds 15");
+    assert.equal((await conversations.summary(conversationId))?.coveredCount, 48);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("each batch merges the previous summary with the next 8 messages", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer();
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  try {
+    const conversationId = await seedConversation(conversations, 32);
+
+    const first = await chat.run({ message: "t1", strategy: "react", reflect: false, conversationId });
+    const second = await chat.run({ message: "t2", strategy: "react", reflect: false, conversationId });
+
+    assert.equal(fake.calls.length, 2);
+    // FR-004: the second call receives the stored summary and the next batch.
+    assert.equal(fake.calls[0]?.previous, null);
+    assert.deepEqual(
+      fake.calls[0]?.messages.map((message) => message.content),
+      ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8"],
+    );
+    assert.equal(fake.calls[1]?.previous, summarizeEvent(first)?.content);
+    assert.deepEqual(
+      fake.calls[1]?.messages.map((message) => message.content),
+      ["m9", "m10", "m11", "m12", "m13", "m14", "m15", "m16"],
+    );
+
+    // The merged summary still carries the first batch, and covers 16 messages.
+    const stored = await conversations.summary(conversationId);
+    assert.equal(stored?.coveredCount, 16);
+    assert.ok(stored?.content.includes("m1"));
+    assert.ok(stored?.content.includes("m16"));
+    assert.equal(summarizeEvent(second)?.coveredMessages, 16);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("the summarize event is first in the trace and reports the stored summary", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer({ respond: () => "Decisões: congelar deploys." });
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  try {
+    const conversationId = await seedConversation(conversations, 16);
+    const result = await chat.run({ message: "e agora?", strategy: "react", reflect: false, conversationId });
+
+    assert.deepEqual(result.trace[0], {
+      type: "summarize",
+      coveredMessages: 8,
+      summarizedMessages: 8,
+      content: "Decisões: congelar deploys.",
+    });
+    // The strategy's own trace follows.
+    assert.equal(result.trace[1]?.type, "answer");
+    assert.equal(result.trace.filter((event) => event.type === "summarize").length, 1);
+    assert.equal(summarizeEvent(result)?.content, (await conversations.summary(conversationId))?.content);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("a summarizer call is counted in llmCalls and never in promptTokens", async () => {
+  const strategy = metricsStrategy({ llmCalls: 3, latencyMs: 1, promptTokens: 777 });
+  const fake = createFakeSummarizer();
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  try {
+    const conversationId = await seedConversation(conversations, 16);
+
+    const batchTurn = await chat.run({ message: "t1", strategy: "react", reflect: false, conversationId });
+    assert.equal(batchTurn.metrics.llmCalls, 4, "strategy's 3 + 1 summarizer call");
+    assert.equal(batchTurn.metrics.promptTokens, 777);
+
+    const plainTurn = await chat.run({ message: "t2", strategy: "react", reflect: false, conversationId });
+    assert.equal(plainTurn.metrics.llmCalls, 3, "no summary, no extra call");
+    assert.equal(plainTurn.metrics.promptTokens, 777);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("an over-budget summary is cut before the event and the store see it", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer({ respond: () => "palavra ".repeat(500) });
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  try {
+    const conversationId = await seedConversation(conversations, 16);
+    const result = await chat.run({ message: "e agora?", strategy: "react", reflect: false, conversationId });
+
+    const content = summarizeEvent(result)?.content ?? "";
+    assert.ok(estimateTokens(content) <= SUMMARY_TOKEN_BUDGET);
+    assert.equal(content, (await conversations.summary(conversationId))?.content);
+  } finally {
+    conversations.close();
+  }
+});
+
+/** Runs one turn with a summarizer that fails, with console.error captured. */
+async function turnWithFailingSummarizer(summarizer: HistorySummarizer) {
+  const strategy = recordingStrategy();
+  const { chat, conversations } = setupWithSummarizer(strategy, summarizer);
+  const logged: unknown[][] = [];
+  const originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  try {
+    const conversationId = await seedConversation(conversations, 16);
+    const result = await chat.run({ message: "e agora?", strategy: "react", reflect: false, conversationId });
+    return { result, logged, conversationId, conversations, strategy };
+  } finally {
+    console.error = originalConsoleError;
+  }
+}
+
+test("a throwing summarizer never fails the turn and keeps every message verbatim", async () => {
+  const fake = createFakeSummarizer({ fail: true });
+  const { result, logged, conversationId, conversations, strategy } = await turnWithFailingSummarizer(fake);
+  try {
+    // FR-010, SC-005: the turn succeeds.
+    assert.equal(result.answer, "resposta 1");
+    assert.equal(summarizeEvent(result), undefined);
+    assert.equal(await conversations.summary(conversationId), null);
+    // The attempted call is still counted.
+    assert.equal(result.metrics.llmCalls, 2);
+    // Nothing is lost: all 16 unsummarized messages stay verbatim (FR-001).
+    assert.equal(result.metrics.historyMessages, 16);
+    assert.equal(historyContents(strategy.inputs[0] ?? "").length, 16);
+    assert.equal(result.metrics.contextBreakdown.summary, 0);
+
+    // Logged without conversation content.
+    assert.equal(logged.length, 1);
+    assert.equal(logged[0]?.[0], "History summarization failed.");
+    assert.ok(!JSON.stringify(logged).includes("m1"));
+  } finally {
+    conversations.close();
+  }
+});
+
+test("a blank summary is treated as a failure", async () => {
+  const fake = createFakeSummarizer({ respond: () => "   " });
+  const { result, logged, conversationId, conversations } = await turnWithFailingSummarizer(fake);
+  try {
+    assert.equal(result.answer, "resposta 1");
+    assert.equal(summarizeEvent(result), undefined);
+    assert.equal(await conversations.summary(conversationId), null);
+    assert.equal(result.metrics.historyMessages, 16);
+    assert.equal(logged.length, 1);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("a failed batch is retried on a later turn", async () => {
+  const strategy = recordingStrategy();
+  // Only the first call fails.
+  const fake = createFakeSummarizer({ fail: (call) => call === 1 });
+  const { chat, conversations } = setupWithSummarizer(strategy, fake);
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    const conversationId = await seedConversation(conversations, 16);
+    await chat.run({ message: "t1", strategy: "react", reflect: false, conversationId });
+    assert.equal(await conversations.summary(conversationId), null);
+
+    const retry = await chat.run({ message: "t2", strategy: "react", reflect: false, conversationId });
+
+    assert.equal(fake.calls.length, 2);
+    // The same oldest 8 messages are summarized.
+    assert.deepEqual(
+      fake.calls[1]?.messages.map((message) => message.content),
+      ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8"],
+    );
+    assert.equal((await conversations.summary(conversationId))?.coveredCount, 8);
+    assert.equal(summarizeEvent(retry)?.coveredMessages, 8);
+  } finally {
+    console.error = originalConsoleError;
+    conversations.close();
+  }
+});
+
+test("a summary that lost the race is discarded and the newer one is used", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer({ respond: () => "RESUMO-PERDIDO" });
+  const conversations = new SqliteConversationStore(":memory:");
+  const concurrent = {
+    content: "RESUMO-VENCEDOR",
+    coveredCount: 16,
+  };
+  // Simulates another turn that saved a newer summary first: the guarded upsert refuses this one.
+  const racing: ConversationStore = {
+    ...conversations,
+    create: () => conversations.create(),
+    exists: (id) => conversations.exists(id),
+    append: (id, ...messages) => conversations.append(id, ...messages),
+    lastMessages: (id, limit) => conversations.lastMessages(id, limit),
+    summary: (id) => conversations.summary(id),
+    messagesAfter: (id, after) => conversations.messagesAfter(id, after),
+    async saveSummary(id, input) {
+      const messages = await conversations.messagesAfter(id, 0);
+      await conversations.saveSummary(id, {
+        ...concurrent,
+        coveredUntilMessageId: messages[concurrent.coveredCount - 1]?.id ?? 0,
+      });
+      return conversations.saveSummary(id, input);
+    },
+    close: () => conversations.close(),
+  };
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations: racing,
+    summarizer: fake,
+  });
+  try {
+    const conversationId = await seedConversation(conversations, 20);
+    const result = await chat.run({ message: "e agora?", strategy: "react", reflect: false, conversationId });
+
+    // The refused summary is not used, and no event claims it.
+    assert.equal(summarizeEvent(result), undefined);
+    assert.equal((await conversations.summary(conversationId))?.content, "RESUMO-VENCEDOR");
+    assert.ok((strategy.inputs[0] ?? "").includes("RESUMO-VENCEDOR"));
+    assert.ok(!(strategy.inputs[0] ?? "").includes("RESUMO-PERDIDO"));
+    // The reloaded cursor leaves m17..m20 verbatim, so the partition still holds.
+    assert.equal(result.metrics.historyMessages, 4);
+    assert.deepEqual(historyContents(strategy.inputs[0] ?? ""), ["m17", "m18", "m19", "m20"]);
+  } finally {
+    conversations.close();
+  }
+});
+
+// --- 013 US3: summaries survive restarts --------------------------------------------------------
+
+test("a summary stored before a restart is reused without summarizing again", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "opspilot-chat-summary-"));
+  const path = join(directory, "ops.db");
+  try {
+    // Before the restart: one batch turn stores a summary.
+    const beforeStore = new SqliteConversationStore(path);
+    const fakeA = createFakeSummarizer({ respond: () => "Decisões: congelar deploys." });
+    const beforeStrategy = recordingStrategy();
+    const beforeChat = createChatService({
+      strategies: new Map([["react", beforeStrategy]]),
+      conversations: beforeStore,
+      summarizer: fakeA,
+    });
+    const conversationId = await seedConversation(beforeStore, 16);
+    await beforeChat.run({ message: "t1", strategy: "react", reflect: false, conversationId });
+    assert.equal(fakeA.calls.length, 1);
+    assert.equal((await beforeStore.summary(conversationId))?.coveredCount, 8);
+    beforeStore.close();
+
+    // After the restart: a new store, a new service and a summarizer that must stay untouched.
+    const afterStore = new SqliteConversationStore(path);
+    const fakeB = createFakeSummarizer({ respond: () => "NUNCA-CHAMADO" });
+    const afterStrategy = recordingStrategy();
+    const afterChat = createChatService({
+      strategies: new Map([["react", afterStrategy]]),
+      conversations: afterStore,
+      summarizer: fakeB,
+    });
+    try {
+      const result = await afterChat.run({ message: "t2", strategy: "react", reflect: false, conversationId });
+
+      // SC-006: the stored summary is reused, with no summarizer call and no event.
+      assert.equal(fakeB.calls.length, 0);
+      assert.equal(result.trace.find((event) => event.type === "summarize"), undefined);
+      assert.ok((afterStrategy.inputs[0] ?? "").includes("Decisões: congelar deploys."));
+      assert.ok(result.metrics.contextBreakdown.summary > 0);
+      assert.equal((await afterStore.summary(conversationId))?.coveredCount, 8);
+      // The 8 covered messages stay out of the verbatim history; the other 10 are in it.
+      assert.equal(result.metrics.historyMessages, 10);
+    } finally {
+      afterStore.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true });
   }
 });

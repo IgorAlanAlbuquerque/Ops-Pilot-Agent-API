@@ -11,6 +11,7 @@ import {
   estimateToolDefinitions,
   FirstCallUsageRecorder,
   readPromptTokens,
+  truncateToTokens,
 } from "./tokens.ts";
 
 function resultWithUsage(inputTokens: unknown): LLMResult {
@@ -112,8 +113,53 @@ test("estimateToolDefinitions sums the estimate of each OpenAI tool definition",
 });
 
 test("buildContextBreakdown labels the estimate and totals the entries", () => {
-  const parts = { instructions: 10, tools: 20, memories: 3, history: 40, message: 5 };
+  const parts = { instructions: 10, tools: 20, memories: 3, summary: 7, history: 40, message: 5 };
   const breakdown = buildContextBreakdown(parts);
-  assert.deepEqual(breakdown, { method: "chars/4", ...parts, total: 78 });
+  assert.deepEqual(breakdown, { method: "chars/4", ...parts, total: 85 });
   assert.deepEqual(buildContextBreakdown(parts), breakdown);
+});
+
+// --- 013: budget -----------------------------------------------------------------------------
+
+test("truncateToTokens leaves a text within budget untouched apart from trimming", () => {
+  assert.equal(truncateToTokens("", 150), "");
+  assert.equal(truncateToTokens("   ", 150), "");
+  assert.equal(truncateToTokens("  decisão mantida  ", 150), "decisão mantida");
+  // Exactly at the budget.
+  const exact = "a".repeat(600);
+  assert.equal(estimateTokens(exact), 150);
+  assert.equal(truncateToTokens(exact, 150), exact);
+});
+
+test("truncateToTokens cuts a longer text to the budget and marks it", () => {
+  const long = `${"palavra ".repeat(400)}fim`;
+  const cut = truncateToTokens(long, 150);
+  assert.ok(estimateTokens(cut) <= 150);
+  assert.ok(cut.endsWith("…"));
+  // Cut at a word boundary: no partial word before the ellipsis.
+  assert.ok(cut.startsWith("palavra palavra"));
+  assert.ok(!cut.includes("palav…"));
+});
+
+test("truncateToTokens counts code points, not bytes or UTF-16 units", () => {
+  // 10 budget tokens = 40 code points; "ação " is 5 code points, 7 UTF-8 bytes.
+  const accented = "ação ".repeat(40);
+  const cut = truncateToTokens(accented, 10);
+  assert.ok(estimateTokens(cut) <= 10);
+  assert.ok([...cut].length <= 40);
+
+  const emoji = "🔥".repeat(100);
+  const cutEmoji = truncateToTokens(emoji, 5);
+  assert.ok(estimateTokens(cutEmoji) <= 5);
+});
+
+test("truncateToTokens with a budget of 0 or less is empty", () => {
+  assert.equal(truncateToTokens("qualquer texto", 0), "");
+  assert.equal(truncateToTokens("qualquer texto", -3), "");
+});
+
+test("truncateToTokens cuts without a word boundary when there is none", () => {
+  const cut = truncateToTokens("a".repeat(1000), 10);
+  assert.ok(estimateTokens(cut) <= 10);
+  assert.equal(cut, `${"a".repeat(39)}…`);
 });

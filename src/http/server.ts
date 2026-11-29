@@ -4,7 +4,6 @@ import { z } from "zod";
 import { RECALL_LIMIT, userIdSchema } from "../memory/memory-store.ts";
 import {
   ConversationNotFoundError,
-  HISTORY_LIMIT,
   UnknownStrategyError,
   type ChatRequest,
   type ChatRunOptions,
@@ -47,6 +46,13 @@ const traceEventSchema = z.union([
     content: z.string(),
     approved: z.boolean().optional(),
   }),
+  // Chat-level event: the turn folded a batch of older messages into the summary (feature 013).
+  z.object({
+    type: z.literal("summarize"),
+    coveredMessages: z.number().int().positive(),
+    summarizedMessages: z.number().int().positive(),
+    content: z.string().min(1),
+  }),
 ]);
 
 const chatResultSchema = z.object({
@@ -56,7 +62,11 @@ const chatResultSchema = z.object({
   metrics: z.object({
     llmCalls: z.number().int().nonnegative(),
     latencyMs: z.number().nonnegative(),
-    historyMessages: z.number().int().min(0).max(HISTORY_LIMIT),
+    /**
+     * The messages sent word for word: the recent window plus any that left it and wait for their
+     * batch to be summarized, so it has no fixed cap (feature 013).
+     */
+    historyMessages: z.number().int().nonnegative(),
     recalledMemories: z.number().int().min(0).max(RECALL_LIMIT),
     /** Real count from the provider for the turn's first model call (feature 012). */
     promptTokens: z.number().int().nonnegative().nullable(),
@@ -66,6 +76,7 @@ const chatResultSchema = z.object({
       instructions: z.number().int().nonnegative(),
       tools: z.number().int().nonnegative(),
       memories: z.number().int().nonnegative(),
+      summary: z.number().int().nonnegative(),
       history: z.number().int().nonnegative(),
       message: z.number().int().nonnegative(),
       total: z.number().int().nonnegative(),
