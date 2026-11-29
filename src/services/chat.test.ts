@@ -14,6 +14,11 @@ import { formatMemoriesBlock } from "../agents/memory-context.ts";
 import { estimateTokens } from "../context/tokens.ts";
 import { createFakeSummarizer } from "../agents/fake-summarizer.ts";
 import {
+  createStrategyRouter,
+  NO_ROUTER_REASON,
+  ROUTER_FALLBACK_REASON,
+} from "../agents/strategy-router.ts";
+import {
   formatSummaryBlock,
   RECENT_WINDOW,
   SUMMARY_TOKEN_BUDGET,
@@ -935,12 +940,14 @@ test("the summarize event is first in the trace and reports the stored summary",
 
     assert.deepEqual(result.trace[0], {
       type: "summarize",
+      node: "context",
       coveredMessages: 8,
       summarizedMessages: 8,
       content: "Decisões: congelar deploys.",
     });
-    // The strategy's own trace follows.
-    assert.equal(result.trace[1]?.type, "answer");
+    // The route event follows the summarize event, then the strategy's own trace (feature 015).
+    assert.equal(result.trace[1]?.type, "route");
+    assert.equal(result.trace[2]?.type, "answer");
     assert.equal(result.trace.filter((event) => event.type === "summarize").length, 1);
     assert.equal(summarizeEvent(result)?.content, (await conversations.summary(conversationId))?.content);
   } finally {
@@ -1388,5 +1395,129 @@ test("US3: contextTrim reports dropped messages, dropped memories and a shortene
   } finally {
     conversations.close();
     memories.close();
+  }
+});
+
+// --- 015: unified production graph with strategy router -----------------------------------------
+
+/** A router whose single structured-output call returns the scripted route and reason. */
+function routerReturning(route: string, reason: string) {
+  return createStrategyRouter({
+    modelFactory: () => new FakeListChatModel({ responses: [JSON.stringify({ route, reason })] }),
+  });
+}
+
+test("015: with no strategy the router chooses, and its event leads the trace", async () => {
+  const strategy = recordingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    router: routerReturning("react", "Single lookup."),
+  });
+  try {
+    const result = await chat.run({ message: "liste os alertas", reflect: false });
+    assert.deepEqual(result.trace[0], {
+      type: "route",
+      node: "router",
+      route: "react",
+      reason: "Single lookup.",
+      override: false,
+    });
+    // Strategy's one call plus the router's one call.
+    assert.equal(result.metrics.llmCalls, 2);
+    assert.equal(result.trace.at(-1)?.node, "react");
+  } finally {
+    conversations.close();
+  }
+});
+
+test("015: a request that names a strategy overrides the router with no model call", async () => {
+  const strategy = recordingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  let routerCalls = 0;
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    router: {
+      async route() {
+        routerCalls += 1;
+        return { route: "react" as const, reason: "x", llmCalls: 1 };
+      },
+    },
+  });
+  try {
+    const result = await chat.run({ message: "oi", strategy: "react", reflect: false });
+    assert.equal(routerCalls, 0);
+    assert.equal(result.metrics.llmCalls, 1);
+    const routeEvent = result.trace.find((event) => event.type === "route");
+    assert.equal(routeEvent?.type === "route" ? routeEvent.override : null, true);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("015: a router failure falls back to react without failing the turn", async () => {
+  const strategy = recordingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    // An empty response list makes the model throw, so the router falls back.
+    router: createStrategyRouter({ modelFactory: () => new FakeListChatModel({ responses: [] }) }),
+  });
+  try {
+    const result = await chat.run({ message: "oi", reflect: false });
+    const routeEvent = result.trace.find((event) => event.type === "route");
+    assert.equal(routeEvent?.type === "route" ? routeEvent.route : null, "react");
+    assert.equal(routeEvent?.type === "route" ? routeEvent.reason : null, ROUTER_FALLBACK_REASON);
+    assert.equal(result.answer, "resposta 1");
+  } finally {
+    console.error = originalConsoleError;
+    conversations.close();
+  }
+});
+
+test("015: with no router configured the turn routes to react", async () => {
+  const strategy = recordingStrategy();
+  const conversations = new SqliteConversationStore(":memory:");
+  const chat = createChatService({ strategies: new Map([["react", strategy]]), conversations });
+  try {
+    const result = await chat.run({ message: "oi", reflect: false });
+    const routeEvent = result.trace.find((event) => event.type === "route");
+    assert.equal(routeEvent?.type === "route" ? routeEvent.reason : null, NO_ROUTER_REASON);
+    assert.equal(result.metrics.llmCalls, 1);
+  } finally {
+    conversations.close();
+  }
+});
+
+test("015: every trace event of a routed turn carries a node, in order context then router then strategy", async () => {
+  const strategy = recordingStrategy();
+  const fake = createFakeSummarizer({ respond: () => "resumo do plantao" });
+  const conversations = new SqliteConversationStore(":memory:");
+  const chat = createChatService({
+    strategies: new Map([["react", strategy]]),
+    conversations,
+    summarizer: fake,
+    router: routerReturning("react", "Single lookup."),
+  });
+  try {
+    const { id } = await conversations.create();
+    for (let index = 1; index <= 16; index += 1) {
+      await conversations.append(id, { role: index % 2 === 1 ? "user" : "assistant", content: `m${index}` });
+    }
+    const result = await chat.run({ message: "e agora?", reflect: false, conversationId: id });
+    assert.equal(result.trace[0]?.type, "summarize");
+    assert.equal(result.trace[0]?.node, "context");
+    assert.equal(result.trace[1]?.type, "route");
+    assert.equal(result.trace[1]?.node, "router");
+    for (const event of result.trace) {
+      assert.ok(["context", "router", "react"].includes(event.node));
+    }
+  } finally {
+    conversations.close();
   }
 });

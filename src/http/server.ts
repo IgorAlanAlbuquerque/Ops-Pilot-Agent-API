@@ -11,23 +11,37 @@ import {
 
 const chatRequestSchema = z.object({
   message: z.string().trim().min(1),
-  strategy: z.string().trim().default("react"),
+  // Optional override (feature 015): no default. Omitted → the router chooses; a blank value trims
+  // to "" and reaches the service, which rejects it with 422 as an unknown strategy.
+  strategy: z.string().trim().optional(),
   reflect: z.boolean().default(false),
   conversationId: z.uuid().optional(),
   userId: userIdSchema.optional(),
 });
 
+// Every `/chat` trace event names the graph node that produced it (feature 015).
+const nodeSchema = z.enum([
+  "context",
+  "router",
+  "react",
+  "plan-and-execute",
+  "reflection",
+  "response",
+]);
+
 const traceEventSchema = z.union([
-  z.object({ type: z.literal("thought"), content: z.string() }),
+  z.object({ type: z.literal("thought"), node: nodeSchema, content: z.string() }),
   z.object({
     type: z.literal("action"),
+    node: nodeSchema,
     tool: z.string(),
     args: z.record(z.string(), z.unknown()),
   }),
-  z.object({ type: z.literal("observation"), content: z.string() }),
-  z.object({ type: z.literal("plan"), steps: z.array(z.string()) }),
+  z.object({ type: z.literal("observation"), node: nodeSchema, content: z.string() }),
+  z.object({ type: z.literal("plan"), node: nodeSchema, steps: z.array(z.string()) }),
   z.object({
     type: z.literal("critique"),
+    node: nodeSchema,
     source: z.literal("replanner"),
     content: z.string(),
     decision: z.enum(["follow", "adjust", "end"]),
@@ -35,6 +49,7 @@ const traceEventSchema = z.union([
   }),
   z.object({
     type: z.literal("critique"),
+    node: nodeSchema,
     source: z.literal("reflection"),
     content: z.string(),
     approved: z.boolean(),
@@ -43,15 +58,25 @@ const traceEventSchema = z.union([
   }),
   z.object({
     type: z.literal("answer"),
+    node: nodeSchema,
     content: z.string(),
     approved: z.boolean().optional(),
   }),
   // Chat-level event: the turn folded a batch of older messages into the summary (feature 013).
   z.object({
     type: z.literal("summarize"),
+    node: nodeSchema,
     coveredMessages: z.number().int().positive(),
     summarizedMessages: z.number().int().positive(),
     content: z.string().min(1),
+  }),
+  // Chat-level event: the router (or an override) chose the strategy for this turn (feature 015).
+  z.object({
+    type: z.literal("route"),
+    node: nodeSchema,
+    route: z.enum(["react", "plan-and-execute", "reflection"]),
+    reason: z.string().min(1).max(281),
+    override: z.boolean(),
   }),
 ]);
 
@@ -60,6 +85,7 @@ const chatResultSchema = z.object({
   answer: z.string(),
   trace: z.array(traceEventSchema),
   metrics: z.object({
+    // Every model call of the turn: the strategy's, the summarizer's and the router's (feature 015).
     llmCalls: z.number().int().nonnegative(),
     latencyMs: z.number().nonnegative(),
     /**

@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { createHistorySummarizer } from "./agents/history-summarizer.ts";
 import { createStrategyRegistry } from "./agents/index.ts";
+import { createStrategyRouter } from "./agents/strategy-router.ts";
 import { createChatApp } from "./http/server.ts";
 import { createLearningReflector } from "./memory/learning-reflector.ts";
 import { SqliteMemoryStore } from "./memory/memory-store.ts";
@@ -46,6 +47,9 @@ async function startServer(): Promise<void> {
       // History summarization (feature 013): same provider as the chat, with its own timeout.
       summarizer: createHistorySummarizer(),
       contextBudgets,
+      // Strategy routing (feature 015): uses the chat model settings and its own 15 s timeout; a
+      // request that names a strategy skips it, and any routing failure falls back to react.
+      router: createStrategyRouter(),
     });
     const httpServer = createServer(createChatApp({ chatService }));
     server = httpServer;

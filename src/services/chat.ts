@@ -4,13 +4,19 @@ import {
   SUMMARY_TOKEN_BUDGET,
 } from "../agents/conversation-summary.ts";
 import type { HistorySummarizer } from "../agents/history-summarizer.ts";
-import { withReflection } from "../agents/reflection.ts";
 import type { ReflectionOptions } from "../agents/reflection.ts";
 import type { StrategyRegistry } from "../agents/index.ts";
+import {
+  runProductionTurn,
+  UnknownStrategyError,
+  type PreparedContext,
+  type ResponseInput,
+} from "../agents/production-graph.ts";
+import type { StrategyRouter } from "../agents/strategy-router.ts";
 import type {
+  ChatTraceEvent,
   ReasoningMetrics,
   ReasoningResult,
-  ReasoningTraceEvent,
   SummarizeTraceEvent,
 } from "../agents/types.ts";
 import type { LearningReflector } from "../memory/learning-reflector.ts";
@@ -33,7 +39,8 @@ import {
 
 export interface ChatRequest {
   message: string;
-  strategy: string;
+  /** Optional override (feature 015): when given, the router makes no model call. */
+  strategy?: string;
   reflect: boolean;
   conversationId?: string;
   /** Enables per-user semantic memory for this request (recall + memory tools). */
@@ -47,8 +54,11 @@ export interface ChatRunOptions {
 
 export interface ChatResult extends Omit<ReasoningResult, "trace"> {
   conversationId: string;
-  /** The strategy's trace, preceded by a `summarize` event when this turn built a summary. */
-  trace: Array<ReasoningTraceEvent | SummarizeTraceEvent>;
+  /**
+   * The turn's trace, every event tagged with its `node` (feature 015): the `context` summarize
+   * event (if any), then the `router` route event, then the strategy's events.
+   */
+  trace: ChatTraceEvent[];
   metrics: ReasoningMetrics & {
     historyMessages: number;
     recalledMemories: number;
@@ -77,14 +87,12 @@ export interface ChatServiceDependencies {
   reflectionOptions?: ReflectionOptions;
   /** Per-section context limits (feature 014); defaults to DEFAULT_CONTEXT_BUDGETS. */
   contextBudgets?: ContextBudgets;
+  /** Chooses the strategy when the request names none (feature 015); without it, routes to react. */
+  router?: StrategyRouter;
 }
 
-export class UnknownStrategyError extends Error {
-  constructor(readonly strategy: string) {
-    super(`Unknown strategy: ${strategy}`);
-    this.name = "UnknownStrategyError";
-  }
-}
+// Thrown by the graph's override resolution; re-exported so the HTTP edge keeps mapping it to 422.
+export { UnknownStrategyError };
 
 export class ConversationNotFoundError extends Error {
   constructor(readonly conversationId: string) {
@@ -126,6 +134,11 @@ function contextBreakdownFor(
     console.error("Context breakdown failed.");
   }
   return buildContextBreakdown(sources);
+}
+
+/** Opaque payload the context node threads through the graph to the response node (feature 015). */
+interface ChatContextExtra {
+  built: BuiltContext;
 }
 
 /** The conversation context of one turn: the summary to send plus the word-for-word messages. */
@@ -251,86 +264,118 @@ export function createChatService(
     }
   }
 
+  /**
+   * The graph's `context` node (feature 015): the old head of `run`, unchanged. It loads history
+   * (summarizing when due), recalls memories, binds the per-user memory tools, and builds the
+   * prompt (feature 014). The rejection of an unknown `conversationId` lives here, so an unknown
+   * `strategy` (resolved before this node) still takes precedence, as it did before.
+   */
+  async function prepareContext(
+    request: ChatRequest,
+    signal: AbortSignal | undefined,
+  ): Promise<PreparedContext<ChatContextExtra>> {
+    if (request.conversationId !== undefined && !(await conversations.exists(request.conversationId))) {
+      throw new ConversationNotFoundError(request.conversationId);
+    }
+    // History is read before the new message is stored, so it never includes the current turn.
+    const {
+      summary,
+      verbatim: history,
+      event: summarizeEvent,
+      summarizerCalls,
+    }: HistoryContext = request.conversationId
+      ? await buildHistory(request.conversationId, signal)
+      : { summary: null, verbatim: [], summarizerCalls: 0 };
+    // Recall uses the raw message (not the composed prompt) and only runs for a known user.
+    const recalled = request.userId !== undefined ? await safeRecall(request.userId, request.message) : [];
+    // Memory tools are bound to this request's user by the server; the model never chooses it.
+    const runContext =
+      request.userId !== undefined && memories !== undefined
+        ? { extraTools: createMemoryTools(memories, request.userId) }
+        : undefined;
+    // The context builder (feature 014) assembles the final prompt in the order
+    // memories → summary → recent history → new message, and applies each section's limit. Every
+    // route runs on the same built prompt, so the limits are the same for all of them.
+    const built = buildContext(
+      { message: request.message, summary, history, memories: recalled },
+      contextBudgets,
+    );
+    return {
+      prompt: built.prompt,
+      runContext,
+      // The summarize event belongs to the context step and comes first in the trace (FR-007).
+      events: summarizeEvent ? [{ ...summarizeEvent, node: "context" }] : [],
+      llmCalls: summarizerCalls,
+      extra: { built },
+    };
+  }
+
+  /**
+   * The graph's `response` node (feature 015): the old tail of `run`, unchanged. It stores the
+   * completed turn, schedules learning, and assembles the result and metrics.
+   */
+  async function buildResponse(
+    input: ResponseInput<ChatRequest, ChatContextExtra>,
+    signal: AbortSignal | undefined,
+  ): Promise<ChatResult> {
+    const { request, outcome, prepared } = input;
+    // Persist only completed turns. A failed run has already thrown; a timed-out one (the HTTP
+    // deadline already answered 504) is rejected here before anything is created or stored.
+    signal?.throwIfAborted();
+    // A new conversation is created only now, so failures never leave empty conversations.
+    const conversationId = request.conversationId ?? (await conversations.create()).id;
+    await conversations.append(
+      conversationId,
+      { role: "user", content: request.message },
+      { role: "assistant", content: outcome.answer },
+    );
+    // Only completed, non-aborted turns reach this point; only the raw user message is reflected on.
+    // A turn that forgot something must not be learned from, or the reflector could re-learn the
+    // very fact the user just asked to forget (observed in the manual run).
+    const forgotThisTurn = outcome.trace.some(
+      (event) => event.type === "action" && event.tool === "forget_preference",
+    );
+    if (request.userId !== undefined && !forgotThisTurn) {
+      scheduleLearning(request.userId, request.message);
+    }
+
+    const built = prepared.extra.built;
+    // The strategy-internal estimate is folded into the breakdown, not exposed on its own.
+    const { firstCallEstimate, ...strategyMetrics } = outcome.metrics;
+    return {
+      answer: outcome.answer,
+      conversationId,
+      trace: input.trace,
+      metrics: {
+        ...strategyMetrics,
+        // Strategy + summarizer + router calls (feature 015).
+        llmCalls: input.llmCalls,
+        // The kept counts: what the per-section limits actually sent (feature 014).
+        historyMessages: built.history.length,
+        recalledMemories: built.memories.length,
+        promptTokens: outcome.metrics.promptTokens ?? null,
+        contextBreakdown: contextBreakdownFor(firstCallEstimate, built.estimates),
+        contextTrim: built.trim,
+      },
+    };
+  }
+
   return {
     async run(request, options = {}) {
-      const baseStrategy = dependencies.strategies.get(request.strategy);
-      if (!baseStrategy) {
-        throw new UnknownStrategyError(request.strategy);
-      }
-      if (request.conversationId !== undefined && !(await conversations.exists(request.conversationId))) {
-        throw new ConversationNotFoundError(request.conversationId);
-      }
-
-      // History is read before the new message is stored, so it never includes the current turn.
-      const {
-        summary,
-        verbatim: history,
-        event: summarizeEvent,
-        summarizerCalls,
-      }: HistoryContext = request.conversationId
-        ? await buildHistory(request.conversationId, options.signal)
-        : { summary: null, verbatim: [], summarizerCalls: 0 };
-      // Recall uses the raw message (not the composed prompt) and only runs for a known user.
-      const recalled = request.userId !== undefined ? await safeRecall(request.userId, request.message) : [];
-      // Memory tools are bound to this request's user by the server; the model never chooses it.
-      const runContext =
-        request.userId !== undefined && memories !== undefined
-          ? { extraTools: createMemoryTools(memories, request.userId) }
-          : undefined;
-
-      const core = request.reflect
-        ? withReflection(baseStrategy, dependencies.reflectionOptions)
-        : baseStrategy;
-      // The context builder (feature 014) assembles the final prompt in the order
-      // memories → summary → recent history → new message, and applies each section's limit. Every
-      // strategy runs on the same built prompt, so the limits are the same for all of them.
-      const built = buildContext(
-        { message: request.message, summary, history, memories: recalled },
-        contextBudgets,
-      );
-      const input = { input: built.prompt, maxIterations: 10, responseStyle: "structured" as const };
-      const result = await core.run(input, runContext);
-
-      // Persist only completed turns. A failed run has already thrown; a timed-out one (the HTTP
-      // deadline already answered 504) is rejected here before anything is created or stored.
-      options.signal?.throwIfAborted();
-      // A new conversation is created only now, so failures never leave empty conversations.
-      const conversationId = request.conversationId ?? (await conversations.create()).id;
-      await conversations.append(
-        conversationId,
-        { role: "user", content: request.message },
-        { role: "assistant", content: result.answer },
-      );
-      // Only completed, non-aborted turns reach this point (FR-008); only the raw user message is
-      // reflected on — never the answer or the composed prompt (FR-001).
-      // A turn that forgot something must not be learned from, or the reflector could re-learn the
-      // very fact the user just asked to forget (observed in the manual run).
-      const forgotThisTurn = result.trace.some(
-        (event) => event.type === "action" && event.tool === "forget_preference",
-      );
-      if (request.userId !== undefined && !forgotThisTurn) {
-        scheduleLearning(request.userId, request.message);
-      }
-
-      // The strategy-internal estimate is folded into the breakdown, not exposed on its own.
-      const { firstCallEstimate, ...strategyMetrics } = result.metrics;
-      return {
-        ...result,
-        conversationId,
-        // The summarize event happened before the strategy ran, so it comes first (FR-007).
-        trace: summarizeEvent ? [summarizeEvent, ...result.trace] : result.trace,
-        metrics: {
-          ...strategyMetrics,
-          // Every model call is counted, the summarizer's included (FR-008).
-          llmCalls: strategyMetrics.llmCalls + summarizerCalls,
-          // The kept counts: what the per-section limits actually sent (feature 014).
-          historyMessages: built.history.length,
-          recalledMemories: built.memories.length,
-          promptTokens: result.metrics.promptTokens ?? null,
-          contextBreakdown: contextBreakdownFor(firstCallEstimate, built.estimates),
-          contextTrim: built.trim,
+      // The whole turn runs through the production graph: context → router → strategy → response
+      // (feature 015). Override resolution (an unknown strategy → UnknownStrategyError) happens
+      // first inside the graph, before the context node checks the conversation id.
+      return runProductionTurn<ChatRequest, ChatResult, ChatContextExtra>(
+        {
+          strategies: dependencies.strategies,
+          router: dependencies.router,
+          reflectionOptions: dependencies.reflectionOptions,
+          context: prepareContext,
+          response: buildResponse,
         },
-      };
+        request,
+        { signal: options.signal },
+      );
     },
   };
 }

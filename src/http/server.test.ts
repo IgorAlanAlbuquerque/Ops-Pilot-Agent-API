@@ -6,6 +6,7 @@ import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { angleFor, angleVector, createTableEmbedder } from "../memory/fake-embedder.ts";
 import { SqliteMemoryStore } from "../memory/memory-store.ts";
 import { createChatService } from "../services/chat.ts";
+import { createStrategyRouter, NO_ROUTER_REASON } from "../agents/strategy-router.ts";
 import { SqliteConversationStore } from "../store/sqlite-conversation-store.ts";
 import type { ReasoningResult, ReasoningStrategy } from "../agents/types.ts";
 import { createChatApp } from "./server.ts";
@@ -73,7 +74,7 @@ function fakeStrategy(
   };
 }
 
-test("POST /chat defaults to react and returns the strategy result shape", async () => {
+test("POST /chat without a router runs react and returns the strategy result shape", async () => {
   const calls: Array<{ name: string; input: unknown }> = [];
   const strategies = new Map<string, ReasoningStrategy>([
     ["react", fakeStrategy("react", calls)],
@@ -94,7 +95,13 @@ test("POST /chat defaults to react and returns the strategy result shape", async
     assert.deepEqual(
       { answer: body.answer, trace: body.trace, metrics: body.metrics },
       {
-        ...fakeResult,
+        answer: fakeResult.answer,
+        // With no router the turn routes to react (override:false), then the strategy's events,
+        // every event tagged with its node (feature 015).
+        trace: [
+          { type: "route", node: "router", route: "react", reason: NO_ROUTER_REASON, override: false },
+          { type: "answer", node: "react", content: "The fake strategy completed." },
+        ],
         metrics: {
           ...fakeResult.metrics,
           historyMessages: 0,
@@ -743,14 +750,28 @@ function serviceReturningTrace(trace: unknown, historyMessages = 0) {
 
 const validSummarizeEvent = {
   type: "summarize",
+  node: "context",
   coveredMessages: 16,
   summarizedMessages: 8,
   content: "Decisões: congelar deploys; Pendências: confirmar provedor.",
 } as const;
 
+const validRouteEvent = {
+  type: "route",
+  node: "router",
+  route: "react",
+  reason: "Single lookup.",
+  override: false,
+} as const;
+
 test("POST /chat returns a summarize event and accepts a history above the window", async () => {
   const running = await listen(
-    createChatApp({ chatService: serviceReturningTrace([validSummarizeEvent, { type: "answer", content: "ok" }], 15) }),
+    createChatApp({
+      chatService: serviceReturningTrace(
+        [validSummarizeEvent, validRouteEvent, { type: "answer", node: "react", content: "ok" }],
+        15,
+      ),
+    }),
   );
   try {
     const response = await postChat(running.url, { message: "Check alerts" });
@@ -785,5 +806,134 @@ test("POST /chat answers 500 for a malformed summarize event", async () => {
     }
   } finally {
     console.error = originalConsoleError;
+  }
+});
+
+// --- 015: routing and the node/route schema ----------------------------------------------------
+
+test("POST /chat routes a request with no strategy to the router's choice", async () => {
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const strategies = new Map<string, ReasoningStrategy>([
+    ["react", fakeStrategy("react", calls)],
+    ["plan-and-execute", fakeStrategy("plan-and-execute", calls)],
+  ]);
+  const app = createChatApp({
+    chatService: createChatService({
+      strategies,
+      conversations: memoryConversations(),
+      router: createStrategyRouter({
+        modelFactory: () =>
+          new FakeListChatModel({
+            responses: [JSON.stringify({ route: "plan-and-execute", reason: "Multi-step." })],
+          }),
+      }),
+    }),
+  });
+  const running = await listen(app);
+
+  try {
+    const response = await postChat(running.url, { message: "investigate and fix" });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(calls[0]?.name, "plan-and-execute");
+    const routeEvent = body.trace.find((event: { type: string }) => event.type === "route");
+    assert.deepEqual(routeEvent, {
+      type: "route",
+      node: "router",
+      route: "plan-and-execute",
+      reason: "Multi-step.",
+      override: false,
+    });
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("POST /chat with a named strategy marks the route event as an override", async () => {
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const strategies = new Map<string, ReasoningStrategy>([
+    ["react", fakeStrategy("react", calls)],
+    ["plan-and-execute", fakeStrategy("plan-and-execute", calls)],
+  ]);
+  const app = createChatApp({
+    chatService: createChatService({ strategies, conversations: memoryConversations() }),
+  });
+  const running = await listen(app);
+
+  try {
+    const response = await postChat(running.url, { message: "x", strategy: "plan-and-execute" });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(calls[0]?.name, "plan-and-execute");
+    const routeEvent = body.trace.find((event: { type: string }) => event.type === "route");
+    assert.equal(routeEvent.override, true);
+    assert.equal(routeEvent.route, "plan-and-execute");
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("POST /chat accepts strategy reflection as a route", async () => {
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const app = createChatApp({
+    chatService: createChatService({
+      strategies: new Map<string, ReasoningStrategy>([["react", fakeStrategy("react", calls)]]),
+      conversations: memoryConversations(),
+      reflectionOptions: {
+        modelFactory: () =>
+          new FakeListChatModel({ responses: [JSON.stringify({ approved: true, feedback: "" })] }),
+      },
+    }),
+  });
+  const running = await listen(app);
+
+  try {
+    const response = await postChat(running.url, { message: "x", strategy: "reflection" });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    const routeEvent = body.trace.find((event: { type: string }) => event.type === "route");
+    assert.equal(routeEvent.route, "reflection");
+    assert.equal(routeEvent.override, true);
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("POST /chat answers 500 for a trace event with a missing or unknown node", async () => {
+  const invalidTraces = [
+    [{ type: "answer", content: "ok" }], // missing node
+    [{ type: "answer", node: "planner", content: "ok" }], // unknown node
+    [{ type: "route", node: "router", route: "react", reason: "", override: false }], // blank reason
+    [{ type: "route", node: "router", route: "bogus", reason: "r", override: false }], // bad route
+  ];
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    for (const trace of invalidTraces) {
+      const running = await listen(createChatApp({ chatService: serviceReturningTrace(trace) }));
+      try {
+        const response = await postChat(running.url, { message: "Check alerts" });
+        assert.equal(response.status, 500, JSON.stringify(trace));
+      } finally {
+        await close(running.server);
+      }
+    }
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+test("POST /chat accepts a trace with the route event and every node value", async () => {
+  const trace = [
+    validRouteEvent,
+    { type: "answer", node: "react", content: "ok" },
+  ];
+  const running = await listen(createChatApp({ chatService: serviceReturningTrace(trace) }));
+  try {
+    const response = await postChat(running.url, { message: "Check alerts" });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).trace, trace);
+  } finally {
+    await close(running.server);
   }
 });
