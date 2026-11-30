@@ -4,6 +4,7 @@ import {
   SUMMARY_TOKEN_BUDGET,
 } from "../agents/conversation-summary.ts";
 import type { HistorySummarizer } from "../agents/history-summarizer.ts";
+import { ModelUnavailableError } from "../agents/model.ts";
 import type { ReflectionOptions } from "../agents/reflection.ts";
 import type { StrategyRegistry } from "../agents/index.ts";
 import {
@@ -56,12 +57,15 @@ export interface ChatResult extends Omit<ReasoningResult, "trace"> {
   conversationId: string;
   /**
    * The turn's trace, every event tagged with its `node` (feature 015): the `context` summarize
-   * event (if any), then the `router` route event, then the strategy's events.
+   * event (if any), then the `router` route event, then the strategy's events. A reserve takeover
+   * adds a `fallback` event at the start of its node's segment (feature 016).
    */
   trace: ChatTraceEvent[];
   metrics: ReasoningMetrics & {
     historyMessages: number;
     recalledMemories: number;
+    /** The configured id of the model that answered, or null (feature 016). */
+    modelUsed: string | null;
     /** Real prompt tokens of the turn's first model call, or null (feature 012). */
     promptTokens: number | null;
     /** chars/4 estimate of the assembled context, by source (feature 012). */
@@ -93,6 +97,9 @@ export interface ChatServiceDependencies {
 
 // Thrown by the graph's override resolution; re-exported so the HTTP edge keeps mapping it to 422.
 export { UnknownStrategyError };
+// Thrown by the model factory when every model is exhausted; re-exported so the HTTP edge maps it
+// to 503 without importing from `src/agents/` (feature 016).
+export { ModelUnavailableError };
 
 export class ConversationNotFoundError extends Error {
   constructor(readonly conversationId: string) {
@@ -353,6 +360,8 @@ export function createChatService(
         // The kept counts: what the per-section limits actually sent (feature 014).
         historyMessages: built.history.length,
         recalledMemories: built.memories.length,
+        // The model that produced the answer: the primary, or the reserve after a failover (016).
+        modelUsed: input.modelUsed,
         promptTokens: outcome.metrics.promptTokens ?? null,
         contextBreakdown: contextBreakdownFor(firstCallEstimate, built.estimates),
         contextTrim: built.trim,

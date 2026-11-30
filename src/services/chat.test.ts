@@ -13,6 +13,7 @@ import { formatHistoryBlock } from "../agents/conversation-history.ts";
 import { formatMemoriesBlock } from "../agents/memory-context.ts";
 import { estimateTokens } from "../context/tokens.ts";
 import { createFakeSummarizer } from "../agents/fake-summarizer.ts";
+import { currentModelCallLog, type FallbackRecord } from "../agents/model-call-log.ts";
 import {
   createStrategyRouter,
   NO_ROUTER_REASON,
@@ -1517,6 +1518,56 @@ test("015: every trace event of a routed turn carries a node, in order context t
     for (const event of result.trace) {
       assert.ok(["context", "router", "react"].includes(event.node));
     }
+  } finally {
+    conversations.close();
+  }
+});
+
+// --- feature 016: modelUsed and fallback events through the service -----------
+
+const CHAT_FALLBACK: FallbackRecord = {
+  from: "primary/x",
+  to: "reserve/y",
+  reason: "server_error",
+  attempts: 2,
+  succeeded: true,
+};
+
+test("metrics.modelUsed and a fallback event flow through from a reserve takeover", async () => {
+  const strategy: ReasoningStrategy = {
+    name: "react",
+    async run(): Promise<ReasoningResult> {
+      const log = currentModelCallLog();
+      log?.recordFallback(CHAT_FALLBACK);
+      log?.recordServed("reserve/y");
+      return {
+        answer: "ok",
+        trace: [{ type: "answer", content: "ok" }],
+        metrics: { llmCalls: 1, latencyMs: 1 },
+      };
+    },
+  };
+  const conversations = new SqliteConversationStore(":memory:");
+  const chat = createChatService({ strategies: new Map([["react", strategy]]), conversations });
+  try {
+    const result = await chat.run({ message: "hi", strategy: "react", reflect: false });
+    assert.equal(result.metrics.modelUsed, "reserve/y");
+    const fallback = result.trace.find((event) => event.type === "fallback");
+    assert.ok(fallback);
+    assert.equal(fallback.node, "react");
+    assert.equal(fallback.type === "fallback" ? fallback.to : "", "reserve/y");
+  } finally {
+    conversations.close();
+  }
+});
+
+test("metrics.modelUsed is null when the strategy records no served model", async () => {
+  const strategy = recordingStrategy();
+  const { chat, conversations } = setup(strategy);
+  try {
+    const result = await chat.run({ message: "hi", strategy: "react", reflect: false });
+    assert.equal(result.metrics.modelUsed, null);
+    assert.ok(!result.trace.some((event) => event.type === "fallback"));
   } finally {
     conversations.close();
   }

@@ -5,11 +5,17 @@ import type { Express } from "express";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { angleFor, angleVector, createTableEmbedder } from "../memory/fake-embedder.ts";
 import { SqliteMemoryStore } from "../memory/memory-store.ts";
-import { createChatService } from "../services/chat.ts";
+import {
+  ConversationNotFoundError,
+  createChatService,
+  ModelUnavailableError,
+  UnknownStrategyError,
+} from "../services/chat.ts";
+import { StructuredOutputError } from "../agents/structured-output.ts";
 import { createStrategyRouter, NO_ROUTER_REASON } from "../agents/strategy-router.ts";
 import { SqliteConversationStore } from "../store/sqlite-conversation-store.ts";
 import type { ReasoningResult, ReasoningStrategy } from "../agents/types.ts";
-import { createChatApp } from "./server.ts";
+import { createChatApp, findModelUnavailable } from "./server.ts";
 
 const fakeResult: ReasoningResult = {
   answer: "The fake strategy completed.",
@@ -106,6 +112,7 @@ test("POST /chat without a router runs react and returns the strategy result sha
           ...fakeResult.metrics,
           historyMessages: 0,
           recalledMemories: 0,
+          modelUsed: null,
           promptTokens: null,
           // "Check alerts" is 12 characters → 3 estimated tokens; the fake reports no fixed parts.
           contextBreakdown: {
@@ -618,6 +625,7 @@ function serviceReturning(contextBreakdown: unknown) {
           latencyMs: 1,
           historyMessages: 0,
           recalledMemories: 0,
+          modelUsed: null,
           promptTokens: 1873,
           contextBreakdown,
           contextTrim: validTrim,
@@ -679,6 +687,7 @@ function serviceReturningTrim(contextTrim: unknown) {
           latencyMs: 1,
           historyMessages: 0,
           recalledMemories: 0,
+          modelUsed: null,
           promptTokens: 10,
           contextBreakdown: validBreakdown,
           contextTrim,
@@ -739,6 +748,7 @@ function serviceReturningTrace(trace: unknown, historyMessages = 0) {
           latencyMs: 1,
           historyMessages,
           recalledMemories: 0,
+          modelUsed: null,
           promptTokens: 100,
           contextBreakdown: validBreakdown,
           contextTrim: validTrim,
@@ -936,4 +946,183 @@ test("POST /chat accepts a trace with the route event and every node value", asy
   } finally {
     await close(running.server);
   }
+});
+
+// --- 016: fallback events, modelUsed, and the 503 ----------------------------
+
+function serviceWith(result: unknown) {
+  return { async run() { return result as never; } };
+}
+
+function serviceThrowing(error: unknown) {
+  return {
+    async run(): Promise<never> {
+      throw error;
+    },
+  };
+}
+
+const validFallbackEvent = {
+  type: "fallback",
+  node: "react",
+  from: "primary/x",
+  to: "reserve/y",
+  reason: "server_error",
+  attempts: 2,
+  succeeded: true,
+} as const;
+
+test("POST /chat accepts a fallback event and modelUsed in the response", async () => {
+  const running = await listen(
+    createChatApp({
+      chatService: serviceWith({
+        conversationId: "00000000-0000-4000-8000-000000000001",
+        answer: "ok",
+        trace: [validFallbackEvent, { type: "answer", node: "react", content: "ok" }],
+        metrics: {
+          llmCalls: 1,
+          latencyMs: 1,
+          historyMessages: 0,
+          recalledMemories: 0,
+          modelUsed: "reserve/y",
+          promptTokens: null,
+          contextBreakdown: validBreakdown,
+          contextTrim: validTrim,
+        },
+      }),
+    }),
+  );
+  try {
+    const response = await postChat(running.url, { message: "hi" });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.trace[0], validFallbackEvent);
+    assert.equal(body.metrics.modelUsed, "reserve/y");
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("POST /chat answers 500 for a malformed fallback event", async () => {
+  const invalidEvents = [
+    { ...validFallbackEvent, attempts: 0 },
+    { ...validFallbackEvent, reason: "meltdown" },
+    { ...validFallbackEvent, from: "" },
+  ];
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    for (const event of invalidEvents) {
+      const running = await listen(
+        createChatApp({
+          chatService: serviceWith({
+            conversationId: "00000000-0000-4000-8000-000000000001",
+            answer: "ok",
+            trace: [event],
+            metrics: {
+              llmCalls: 1,
+              latencyMs: 1,
+              historyMessages: 0,
+              recalledMemories: 0,
+              modelUsed: null,
+              promptTokens: null,
+              contextBreakdown: validBreakdown,
+              contextTrim: validTrim,
+            },
+          }),
+        }),
+      );
+      try {
+        const response = await postChat(running.url, { message: "hi" });
+        assert.equal(response.status, 500, JSON.stringify(event));
+      } finally {
+        await close(running.server);
+      }
+    }
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+test("POST /chat answers 503 when no model is available", async () => {
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  const cases = [
+    new ModelUnavailableError(["primary/x", "reserve/y"]),
+    new StructuredOutputError("router failed", 1, {
+      cause: new ModelUnavailableError(["primary/x", "reserve/y"]),
+    }),
+    new Error("wrapper", {
+      cause: new AggregateError([new ModelUnavailableError(["primary/x"])]),
+    }),
+  ];
+  try {
+    for (const error of cases) {
+      const running = await listen(createChatApp({ chatService: serviceThrowing(error) }));
+      try {
+        const response = await postChat(running.url, { message: "hi" });
+        assert.equal(response.status, 503, String(error));
+        // The body carries no model ids or provider text.
+        assert.deepEqual(await response.json(), { error: "Model unavailable" });
+      } finally {
+        await close(running.server);
+      }
+    }
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+test("a request that times out keeps its 504 even when the model was unavailable", async () => {
+  const running = await listen(
+    createChatApp({
+      timeoutMs: 5,
+      chatService: {
+        async run(): Promise<never> {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          throw new ModelUnavailableError(["primary/x"]);
+        },
+      },
+    }),
+  );
+  try {
+    const response = await postChat(running.url, { message: "hi" });
+    assert.equal(response.status, 504);
+    assert.deepEqual(await response.json(), { error: "Request timed out" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("other domain errors keep their status, not 503", async () => {
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  const expectations: Array<[unknown, number]> = [
+    [new UnknownStrategyError("missing"), 422],
+    [new ConversationNotFoundError("00000000-0000-4000-8000-000000000001"), 404],
+    [new Error("boom"), 500],
+  ];
+  try {
+    for (const [error, status] of expectations) {
+      const running = await listen(createChatApp({ chatService: serviceThrowing(error) }));
+      try {
+        const response = await postChat(running.url, { message: "hi" });
+        assert.equal(response.status, status, String(error));
+      } finally {
+        await close(running.server);
+      }
+    }
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+test("findModelUnavailable handles a self-referencing cause without looping", () => {
+  const cyclic: { cause?: unknown } = {};
+  cyclic.cause = cyclic;
+  assert.equal(findModelUnavailable(cyclic), undefined);
+
+  const wrapped = new Error("outer", { cause: new ModelUnavailableError(["primary/x"]) });
+  assert.ok(findModelUnavailable(wrapped) instanceof ModelUnavailableError);
 });

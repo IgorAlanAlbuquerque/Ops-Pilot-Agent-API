@@ -4,6 +4,7 @@ import { z } from "zod";
 import { RECALL_LIMIT, userIdSchema } from "../memory/memory-store.ts";
 import {
   ConversationNotFoundError,
+  ModelUnavailableError,
   UnknownStrategyError,
   type ChatRequest,
   type ChatRunOptions,
@@ -78,6 +79,16 @@ const traceEventSchema = z.union([
     reason: z.string().min(1).max(281),
     override: z.boolean(),
   }),
+  // Chat-level event: the reserve model took over a call in this node's step (feature 016).
+  z.object({
+    type: z.literal("fallback"),
+    node: nodeSchema,
+    from: z.string().min(1),
+    to: z.string().min(1),
+    reason: z.enum(["timeout", "rate_limit", "server_error", "request_rejected", "network"]),
+    attempts: z.number().int().min(1).max(3),
+    succeeded: z.boolean(),
+  }),
 ]);
 
 const chatResultSchema = z.object({
@@ -94,6 +105,8 @@ const chatResultSchema = z.object({
      */
     historyMessages: z.number().int().nonnegative(),
     recalledMemories: z.number().int().min(0).max(RECALL_LIMIT),
+    /** The configured id of the model that answered, or null (feature 016). */
+    modelUsed: z.string().min(1).nullable(),
     /** Real count from the provider for the turn's first model call (feature 012). */
     promptTokens: z.number().int().nonnegative().nullable(),
     /** chars/4 estimate by source; `method` labels it as an estimate (feature 012). */
@@ -139,6 +152,38 @@ function isMalformedJson(error: unknown): boolean {
     "type" in error &&
     error.type === "entity.parse.failed"
   );
+}
+
+/**
+ * Finds a `ModelUnavailableError` anywhere in an error's `cause` chain or in an `AggregateError`'s
+ * `errors` (feature 016). A strategy may wrap the exhaustion — for example `invokeStructuredOutput`
+ * rethrows it as a `StructuredOutputError` with the original as `cause`. The walk is cycle-safe and
+ * bounded in depth, so a self-referencing `cause` cannot loop.
+ */
+export function findModelUnavailable(
+  error: unknown,
+  seen: Set<unknown> = new Set(),
+  depth = 0,
+): ModelUnavailableError | undefined {
+  if (error === null || typeof error !== "object" || depth > 8 || seen.has(error)) {
+    return undefined;
+  }
+  seen.add(error);
+  if (error instanceof ModelUnavailableError) {
+    return error;
+  }
+  if (error instanceof AggregateError) {
+    for (const inner of error.errors) {
+      const found = findModelUnavailable(inner, seen, depth + 1);
+      if (found) {
+        return found;
+      }
+    }
+  }
+  if ("cause" in error) {
+    return findModelUnavailable((error as { cause: unknown }).cause, seen, depth + 1);
+  }
+  return undefined;
 }
 
 /**
@@ -230,6 +275,17 @@ export function createChatApp(options: ChatAppOptions): Express {
     }
     if (error instanceof RequestTimeoutError) {
       response.status(504).json({ error: "Request timed out" });
+      return;
+    }
+    // No model could answer (feature 016). Checked after the timeout, so a turn that ran out of time
+    // keeps its 504. The body carries no model ids or provider text; those go only to the log.
+    const unavailable = findModelUnavailable(error);
+    if (unavailable) {
+      console.error("Chat request failed: no model available.", {
+        models: unavailable.models,
+        error: error instanceof Error ? error.name : typeof error,
+      });
+      response.status(503).json({ error: "Model unavailable" });
       return;
     }
 
