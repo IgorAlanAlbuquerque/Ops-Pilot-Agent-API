@@ -7,8 +7,11 @@ import {
   NO_ROUTER_REASON,
   type StrategyRouter,
 } from "./strategy-router.ts";
+import { ModelCallLog, runWithModelCallLog } from "./model-call-log.ts";
 import type {
   ChatTraceEvent,
+  FallbackTraceEvent,
+  GraphNodeName,
   ReasoningResult,
   ReasoningRunContext,
   RouteDecision,
@@ -57,6 +60,11 @@ export interface ResponseInput<TRequest, TExtra> {
   trace: ChatTraceEvent[];
   /** Strategy + summarizer + router calls (feature 015). */
   llmCalls: number;
+  /**
+   * The configured id of the model that served the strategy step's last successful call
+   * (feature 016), or null when the strategy made no recorded call (test models).
+   */
+  modelUsed: string | null;
 }
 
 export interface ProductionGraphDependencies<
@@ -199,21 +207,43 @@ export async function runProductionTurn<
     return strategy;
   }
 
+  // One log per turn (feature 016): the model layer records takeovers and the served model into it
+  // through AsyncLocalStorage. The nodes turn its records into chat-level `fallback` trace events.
+  const log = new ModelCallLog();
+
+  /** The `fallback` events for records added since `start`, tagged with the node that made them. */
+  const fallbackEventsSince = (start: number, node: GraphNodeName): ChatTraceEvent[] =>
+    log.fallbacks.slice(start).map(
+      (record): FallbackTraceEvent & { node: GraphNodeName } => ({
+        type: "fallback",
+        node,
+        from: record.from,
+        to: record.to,
+        reason: record.reason,
+        attempts: record.attempts,
+        succeeded: record.succeeded,
+      }),
+    );
+
   const GraphState = Annotation.Root({
     prepared: Annotation<PreparedContext<TExtra>>({ value: (_previous, next) => next }),
     decision: Annotation<RouteDecision>({ value: (_previous, next) => next }),
     outcome: Annotation<ReasoningResult>({ value: (_previous, next) => next }),
     events: Annotation<ChatTraceEvent[]>({ value: (_previous, next) => next }),
+    modelUsed: Annotation<string | null>({ value: (_previous, next) => next }),
     result: Annotation<TResult>({ value: (_previous, next) => next }),
   });
   type State = typeof GraphState.State;
 
   const contextNode = async (): Promise<Partial<State>> => {
+    const start = log.fallbacks.length;
     const prepared = await dependencies.context(request, signal);
-    return { prepared, events: prepared.events };
+    // The summarizer's failovers come before the context's own `summarize` event.
+    return { prepared, events: [...fallbackEventsSince(start, "context"), ...prepared.events] };
   };
 
   const routerNode = async (state: State): Promise<Partial<State>> => {
+    const start = log.fallbacks.length;
     const decision = await decide();
     const event: ChatTraceEvent = {
       type: "route",
@@ -222,11 +252,17 @@ export async function runProductionTurn<
       reason: decision.reason,
       override: decision.override,
     };
-    return { decision, events: [...state.events, event] };
+    // The router's own failovers come before its `route` event.
+    return {
+      decision,
+      events: [...state.events, ...fallbackEventsSince(start, "router"), event],
+    };
   };
 
   const strategyNode = async (state: State): Promise<Partial<State>> => {
     const { decision, prepared } = state;
+    const start = log.fallbacks.length;
+    const servedStart = log.served.length;
     const outcome = await strategyFor(decision).run(
       { input: prepared.prompt, maxIterations: 10, responseStyle: "structured" },
       prepared.runContext,
@@ -235,7 +271,14 @@ export async function runProductionTurn<
       ...event,
       node: decision.route,
     }));
-    return { outcome, events: [...state.events, ...tagged] };
+    // The model that produced the answer is the strategy step's last served model (feature 016).
+    const modelUsed =
+      log.served.length > servedStart ? log.served[log.served.length - 1]! : null;
+    return {
+      outcome,
+      modelUsed,
+      events: [...state.events, ...fallbackEventsSince(start, decision.route), ...tagged],
+    };
   };
 
   const responseNode = async (state: State): Promise<Partial<State>> => {
@@ -248,6 +291,7 @@ export async function runProductionTurn<
         outcome,
         trace: state.events,
         llmCalls: outcome.metrics.llmCalls + prepared.llmCalls + decision.llmCalls,
+        modelUsed: state.modelUsed,
       },
       signal,
     );
@@ -276,6 +320,14 @@ export async function runProductionTurn<
     .addEdge("response", END)
     .compile();
 
-  const finalState = await graph.invoke({ events: [] } as Partial<State>, { signal });
-  return finalState.result;
+  try {
+    const finalState = await runWithModelCallLog(log, () =>
+      graph.invoke({ events: [] } as Partial<State>, { signal }),
+    );
+    return finalState.result;
+  } finally {
+    // Close the log once the turn's graph is done, so fire-and-forget background learning (which
+    // runs after this returns) can never mutate a trace already handed to the caller (feature 016).
+    log.close();
+  }
 }

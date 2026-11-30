@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
+import {
+  currentModelCallLog,
+  type FallbackRecord,
+  type ModelCallLog,
+} from "./model-call-log.ts";
 import type { StrategyRegistry } from "./index.ts";
 import {
   availableRoutes,
@@ -419,4 +424,162 @@ test("an unknown strategy throws before the context node runs", async () => {
     UnknownStrategyError,
   );
   assert.equal(contextCalls, 0);
+});
+
+// --- US2 (feature 016): fallback events and modelUsed ---------------------------------
+
+const SERVER_ERROR: FallbackRecord = {
+  from: "primary/x",
+  to: "reserve/y",
+  reason: "server_error",
+  attempts: 2,
+  succeeded: true,
+};
+
+/** A strategy that records into the current log, then answers. */
+function loggingStrategy(
+  name: string,
+  opts: { fallback?: FallbackRecord; served?: string } = {},
+): ReasoningStrategy {
+  return {
+    name,
+    async run(): Promise<ReasoningResult> {
+      const log = currentModelCallLog();
+      if (opts.fallback) {
+        log?.recordFallback(opts.fallback);
+      }
+      if (opts.served) {
+        log?.recordServed(opts.served);
+      }
+      return {
+        answer: `answer from ${name}`,
+        trace: [{ type: "answer", content: `answer from ${name}` }],
+        metrics: { llmCalls: 1, latencyMs: 1 },
+      };
+    },
+  };
+}
+
+test("a strategy failover becomes a fallback event after route, tagged with the route", async () => {
+  const strategies = new Map<string, ReasoningStrategy>([
+    ["react", loggingStrategy("react", { fallback: SERVER_ERROR, served: "reserve/y" })],
+    ["plan-and-execute", recordingStrategy("plan-and-execute")],
+  ]);
+  const router = fakeRouter({ route: "react", reason: "r", llmCalls: 1 });
+  const { captured } = await runTurn({ strategies, router, request: { message: "hi", reflect: false } });
+
+  const trace = captured?.trace ?? [];
+  assert.equal(trace[0]?.type, "route");
+  assert.equal(trace[1]?.type, "fallback");
+  assert.equal(trace[1]?.node, "react");
+  assert.deepEqual(
+    trace[1],
+    { type: "fallback", node: "react", ...SERVER_ERROR },
+  );
+  assert.equal(trace[2]?.type, "answer");
+  assert.equal(captured?.modelUsed, "reserve/y");
+});
+
+test("a context failover becomes a fallback event before the summarize event", async () => {
+  const summarize: ChatTraceEvent = {
+    type: "summarize",
+    node: "context",
+    coveredMessages: 4,
+    summarizedMessages: 4,
+    content: "resumo",
+  };
+  const router = fakeRouter({ route: "react", reason: "r", llmCalls: 1 });
+  const { captured } = await runTurn({
+    router,
+    context: async () => {
+      currentModelCallLog()?.recordFallback(SERVER_ERROR);
+      return stubContext([summarize], 1);
+    },
+    request: { message: "hi", reflect: false },
+  });
+
+  const trace = captured?.trace ?? [];
+  assert.equal(trace[0]?.type, "fallback");
+  assert.equal(trace[0]?.node, "context");
+  assert.equal(trace[1]?.type, "summarize");
+  assert.equal(trace[2]?.type, "route");
+});
+
+test("a router failover becomes a fallback event right before the route event", async () => {
+  const recordingRouter: StrategyRouter = {
+    async route() {
+      currentModelCallLog()?.recordFallback(SERVER_ERROR);
+      return { route: "react", reason: "r", llmCalls: 1 };
+    },
+  };
+  const { captured } = await runTurn({
+    router: recordingRouter,
+    request: { message: "hi", reflect: false },
+  });
+
+  const trace = captured?.trace ?? [];
+  assert.equal(trace[0]?.type, "fallback");
+  assert.equal(trace[0]?.node, "router");
+  assert.equal(trace[1]?.type, "route");
+});
+
+test("with no failover there are no fallback events and modelUsed is null", async () => {
+  const router = fakeRouter({ route: "react", reason: "r", llmCalls: 1 });
+  const { captured } = await runTurn({ router, request: { message: "hi", reflect: false } });
+  assert.ok(!(captured?.trace ?? []).some((event) => event.type === "fallback"));
+  assert.equal(captured?.modelUsed, null);
+});
+
+test("modelUsed is the strategy's last served model, ignoring context and router", async () => {
+  const strategies = new Map<string, ReasoningStrategy>([
+    ["react", loggingStrategy("react", { served: "strategy-model" })],
+    ["plan-and-execute", recordingStrategy("plan-and-execute")],
+  ]);
+  const router: StrategyRouter = {
+    async route() {
+      currentModelCallLog()?.recordServed("router-model");
+      return { route: "react", reason: "r", llmCalls: 1 };
+    },
+  };
+  const { captured } = await runTurn({
+    strategies,
+    router,
+    context: async () => {
+      currentModelCallLog()?.recordServed("context-model");
+      return stubContext();
+    },
+    request: { message: "hi", reflect: false },
+  });
+  assert.equal(captured?.modelUsed, "strategy-model");
+});
+
+test("the turn's log is closed, so a late background write cannot change the trace", async () => {
+  let leaked: ModelCallLog | undefined;
+  const strategies = new Map<string, ReasoningStrategy>([
+    [
+      "react",
+      {
+        name: "react",
+        async run(): Promise<ReasoningResult> {
+          leaked = currentModelCallLog();
+          leaked?.recordServed("reserve/y");
+          return {
+            answer: "answer from react",
+            trace: [{ type: "answer", content: "answer from react" }],
+            metrics: { llmCalls: 1, latencyMs: 1 },
+          };
+        },
+      },
+    ],
+    ["plan-and-execute", recordingStrategy("plan-and-execute")],
+  ]);
+  const router = fakeRouter({ route: "react", reason: "r", llmCalls: 1 });
+  const { captured } = await runTurn({ strategies, router, request: { message: "hi", reflect: false } });
+
+  assert.equal(captured?.modelUsed, "reserve/y");
+  assert.ok(leaked);
+  // Simulate a fire-and-forget background write after the turn returned.
+  assert.doesNotThrow(() => leaked!.recordFallback(SERVER_ERROR));
+  assert.deepEqual(leaked!.fallbacks, []);
+  assert.ok(!(captured?.trace ?? []).some((event) => event.type === "fallback"));
 });

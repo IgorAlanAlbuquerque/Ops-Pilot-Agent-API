@@ -1,5 +1,6 @@
 import type { StructuredToolInterface } from "@langchain/core/tools";
 import { z } from "zod";
+import type { FallbackReason } from "./model.ts";
 
 export type OperationalToolName =
   | "list_alerts"
@@ -117,6 +118,23 @@ export interface RouteTraceEvent {
 }
 
 /**
+ * Chat-level event (feature 016): the reserve model took over one model call. The graph places it
+ * at the start of the segment of the node whose call failed over. Strategies never emit it, so it
+ * stays out of `ReasoningTraceEvent` and the arena/bench/MCP are unaffected.
+ */
+export interface FallbackTraceEvent {
+  type: "fallback";
+  /** The configured id of the model that failed, and of the reserve that took over. */
+  from: string;
+  to: string;
+  reason: FallbackReason;
+  /** Primary attempts made before the failover. */
+  attempts: number;
+  /** Whether the reserve produced an answer. */
+  succeeded: boolean;
+}
+
+/**
  * A chat-level trace event with the `node` of the step that produced it (feature 015). `/chat`
  * returns these; strategies keep emitting bare `ReasoningTraceEvent`s, which the graph tags.
  */
@@ -124,6 +142,7 @@ export type ChatTraceEvent = (
   | ReasoningTraceEvent
   | SummarizeTraceEvent
   | RouteTraceEvent
+  | FallbackTraceEvent
 ) & { node: GraphNodeName };
 
 /**
