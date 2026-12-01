@@ -10,6 +10,7 @@ import { createChatService } from "./services/chat.ts";
 import { primarySeed } from "./services/seed-data.ts";
 import { SqliteConversationStore } from "./store/sqlite-conversation-store.ts";
 import { SqliteOpsStore } from "./store/sqlite-ops-store.ts";
+import { SqliteRequestStore } from "./store/sqlite-request-store.ts";
 
 function configuredPort(): number {
   const port = Number(process.env.PORT ?? "3000");
@@ -24,6 +25,7 @@ async function startServer(): Promise<void> {
   const store = new SqliteOpsStore();
   // Same OPSPILOT_DB resolution as the ops store: conversations live in the same local database.
   const conversations = new SqliteConversationStore();
+  const requests = new SqliteRequestStore();
   // Semantic memory: same database; the embedding model loads lazily on the first recall/remember.
   const memories = new SqliteMemoryStore();
   // Background learning after each turn with userId (feature 011); uses the default chat model.
@@ -32,6 +34,7 @@ async function startServer(): Promise<void> {
   const contextBudgets = readContextBudgets(process.env);
   const closeStores = (): void => {
     memories.close();
+    requests.close();
     conversations.close();
     store.close();
   };
@@ -51,7 +54,7 @@ async function startServer(): Promise<void> {
       // request that names a strategy skips it, and any routing failure falls back to react.
       router: createStrategyRouter(),
     });
-    const httpServer = createServer(createChatApp({ chatService }));
+    const httpServer = createServer(createChatApp({ chatService, requestStore: requests }));
     server = httpServer;
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => {
