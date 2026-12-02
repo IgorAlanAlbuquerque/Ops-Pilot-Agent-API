@@ -59,6 +59,8 @@ function formatTraceEvent(
     }
     case "observation":
       return `${prefix} [Observação] ${event.content}`;
+    case "handoff":
+      return `${prefix} [Transferência] ${event.from} -> ${event.to}: ${event.brief}`;
     case "plan":
       return [
         `${prefix} [Plano]`,

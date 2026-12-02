@@ -32,6 +32,11 @@ export const ROUTE_TABLE: ReadonlyArray<{
     example: "investigue o checkout e abra um incidente high se houver alerta crítico",
   },
   {
+    route: "team",
+    useWhen: "The request benefits from separate factual analysis, planning, and incident execution.",
+    example: "investigue os alertas, planeje a resposta e abra um incidente se houver evidência",
+  },
+  {
     route: "reflection",
     useWhen: "The answer makes claims that must be checked against tool evidence before being given.",
     example: "qual a causa raiz do incidente de payments e já podemos declarar resolvido?",

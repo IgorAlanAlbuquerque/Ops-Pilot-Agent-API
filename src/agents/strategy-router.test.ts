@@ -11,7 +11,7 @@ import {
   routerInstructionsFor,
 } from "./strategy-router.ts";
 
-const ALL_ROUTES: RouteName[] = ["react", "plan-and-execute", "reflection"];
+const ALL_ROUTES: RouteName[] = ["react", "plan-and-execute", "team", "reflection"];
 
 /**
  * A fake chat model whose `withStructuredOutput(...).invoke(input, config)` is scripted per method,
@@ -113,6 +113,19 @@ test("a valid structured decision returns its route and reason with llmCalls 1",
   assert.deepEqual(decision, {
     route: "plan-and-execute",
     reason: "Several dependent steps.",
+    llmCalls: 1,
+  });
+});
+
+test("the automatic router can select team", async () => {
+  const { model } = fakeModel({
+    functionCalling: { route: "team", reason: "Coordinate evidence and incident work." },
+  });
+  const router = createStrategyRouter({ modelFactory: () => model });
+
+  assert.deepEqual(await router.route("coordinate the incident", ALL_ROUTES), {
+    route: "team",
+    reason: "Coordinate evidence and incident work.",
     llmCalls: 1,
   });
 });

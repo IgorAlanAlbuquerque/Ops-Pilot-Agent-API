@@ -90,6 +90,9 @@ export function availableRoutes(strategies: StrategyRegistry): RouteName[] {
   if (strategies.has("plan-and-execute")) {
     routes.push("plan-and-execute");
   }
+  if (strategies.has("team")) {
+    routes.push("team");
+  }
   if (strategies.has("react")) {
     routes.push("reflection");
   }
@@ -126,7 +129,7 @@ export function resolveOverride(
     };
   }
 
-  if (named === "react" || named === "plan-and-execute") {
+  if (named === "react" || named === "plan-and-execute" || named === "team") {
     ensureAvailable(named, routes, named);
     if (request.reflect) {
       ensureAvailable("reflection", routes, "reflection");
@@ -305,6 +308,7 @@ export async function runProductionTurn<
     .addNode("router", routerNode)
     .addNode("react", strategyNode)
     .addNode("plan-and-execute", strategyNode)
+    .addNode("team", strategyNode)
     .addNode("reflection", strategyNode)
     .addNode("response", responseNode)
     .addEdge(START, "context")
@@ -312,10 +316,12 @@ export async function runProductionTurn<
     .addConditionalEdges("router", (state: State) => state.decision.route, {
       react: "react",
       "plan-and-execute": "plan-and-execute",
+      team: "team",
       reflection: "reflection",
     })
     .addEdge("react", "response")
     .addEdge("plan-and-execute", "response")
+    .addEdge("team", "response")
     .addEdge("reflection", "response")
     .addEdge("response", END)
     .compile();

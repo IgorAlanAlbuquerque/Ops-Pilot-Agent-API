@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
+import { InMemoryOpsStore } from "../models/in-memory-ops-store.ts";
+import { primarySeed } from "../services/seed-data.ts";
+import { createStrategyRegistry } from "./index.ts";
 import {
   currentModelCallLog,
   type FallbackRecord,
@@ -122,20 +125,35 @@ function approvingReflection() {
 
 // --- availableRoutes ------------------------------------------------------------------
 
-test("availableRoutes offers react, plan-and-execute and reflection for the full registry", () => {
-  assert.deepEqual(availableRoutes(registry()), ["react", "plan-and-execute", "reflection"]);
+test("the production strategy registry includes team", () => {
+  const strategies = createStrategyRegistry(new InMemoryOpsStore(primarySeed));
+  assert.equal(strategies.get("team")?.name, "team");
+  assert.deepEqual(availableRoutes(strategies), [
+    "react",
+    "plan-and-execute",
+    "team",
+    "reflection",
+  ]);
+});
+
+test("availableRoutes offers every registered strategy and reflection for the full registry", () => {
+  assert.deepEqual(
+    availableRoutes(registry(["react", "plan-and-execute", "team"])),
+    ["react", "plan-and-execute", "team", "reflection"],
+  );
 });
 
 test("availableRoutes offers reflection only when react is registered", () => {
   assert.deepEqual(availableRoutes(registry(["react"])), ["react", "reflection"]);
   assert.deepEqual(availableRoutes(registry(["plan-and-execute"])), ["plan-and-execute"]);
+  assert.deepEqual(availableRoutes(registry(["team"])), ["team"]);
 });
 
 // --- US1: routing ---------------------------------------------------------------------
 
-for (const route of ["react", "plan-and-execute"] as const) {
+for (const route of ["react", "plan-and-execute", "team"] as const) {
   test(`routed to ${route}, only that strategy runs and receives the built prompt`, async () => {
-    const strategies = registry();
+    const strategies = registry(["react", "plan-and-execute", "team"]);
     const router = fakeRouter({ route, reason: "because", llmCalls: 1 });
     const { captured } = await runTurn({
       strategies,
@@ -144,9 +162,11 @@ for (const route of ["react", "plan-and-execute"] as const) {
     });
 
     const ran = strategies.get(route) as RecordingStrategy;
-    const idle = strategies.get(route === "react" ? "plan-and-execute" : "react") as RecordingStrategy;
+    const idle = [...strategies.entries()]
+      .filter(([name]) => name !== route)
+      .map(([, strategy]) => strategy as RecordingStrategy);
     assert.deepEqual(ran.inputs, [PROMPT]);
-    assert.deepEqual(idle.inputs, []);
+    assert.ok(idle.every((strategy) => strategy.inputs.length === 0));
     assert.equal(captured?.decision.route, route);
     assert.equal(captured?.decision.override, false);
     assert.equal(captured?.outcome.answer, `answer from ${route}`);
@@ -312,7 +332,7 @@ test("an abort during routing stops the graph before response runs", async () =>
 
 // --- US3: resolveOverride table (research R5) -----------------------------------------
 
-const ROUTES: RouteName[] = ["react", "plan-and-execute", "reflection"];
+const ROUTES: RouteName[] = ["react", "plan-and-execute", "team", "reflection"];
 
 test("resolveOverride returns undefined when no strategy and no reflect", () => {
   assert.equal(resolveOverride({ reflect: false }, ROUTES), undefined);
@@ -348,6 +368,15 @@ for (const base of ["react", "plan-and-execute"] as const) {
     });
   });
 }
+
+test("resolveOverride supports team as a direct route", () => {
+  assert.deepEqual(resolveOverride({ strategy: "team", reflect: false }, ROUTES), {
+    route: "team",
+    reason: CLIENT_STRATEGY_REASON,
+    override: true,
+    llmCalls: 0,
+  });
+});
 
 for (const reflect of [false, true]) {
   test(`resolveOverride: strategy reflection (reflect=${reflect}) is reflection over react`, () => {
@@ -391,6 +420,33 @@ test("an override makes no router call and tags the route event override:true", 
   assert.equal(routeEvent?.type === "route" ? routeEvent.override : null, true);
   // The router adds nothing to llmCalls on an override (0), only the strategy's 1.
   assert.equal(captured?.llmCalls, 1);
+});
+
+test("the team client override skips the router and tags the handoff with node team", async () => {
+  const strategies = registry(["react", "plan-and-execute", "team"]);
+  const router = fakeRouter({ route: "react", reason: "should not be used", llmCalls: 9 });
+  const team = strategies.get("team") as RecordingStrategy;
+  team.run = async () => ({
+    answer: "team answer",
+    trace: [{ type: "handoff", from: "supervisor", to: "done", brief: "team answer" }],
+    metrics: { llmCalls: 1, latencyMs: 1 },
+  });
+  const { captured } = await runTurn({
+    strategies,
+    router,
+    request: { message: "hi", strategy: "team", reflect: false },
+  });
+
+  assert.deepEqual(router.calls, []);
+  assert.equal(captured?.decision.route, "team");
+  assert.equal(captured?.decision.override, true);
+  assert.deepEqual(captured?.trace.at(-1), {
+    type: "handoff",
+    node: "team",
+    from: "supervisor",
+    to: "done",
+    brief: "team answer",
+  });
 });
 
 test("reflect over plan-and-execute runs the plan-and-execute strategy wrapped", async () => {
