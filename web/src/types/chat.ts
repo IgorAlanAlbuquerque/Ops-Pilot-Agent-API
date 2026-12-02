@@ -5,6 +5,7 @@ const nodeSchema = z.enum([
   'router',
   'react',
   'plan-and-execute',
+  'team',
   'reflection',
   'response',
 ]);

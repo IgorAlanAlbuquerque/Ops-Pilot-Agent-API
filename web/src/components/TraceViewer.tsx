@@ -11,6 +11,7 @@ function eventLabel(event: TraceEvent): string {
     answer: 'Resposta',
     summarize: 'Resumo',
     route: 'Roteamento',
+    handoff: 'Transferência',
     fallback: 'Fallback',
   };
   return labels[event.type] ?? `Evento ${event.type}`;

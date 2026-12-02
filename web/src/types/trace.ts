@@ -3,6 +3,7 @@ export type NodeName =
   | 'router'
   | 'react'
   | 'plan-and-execute'
+  | 'team'
   | 'reflection'
   | 'response';
 
