@@ -67,6 +67,13 @@ export interface AnswerTraceEvent {
   approved?: boolean;
 }
 
+export interface HandoffTraceEvent {
+  type: "handoff";
+  from: "supervisor";
+  to: "analista" | "planejador" | "executor" | "done";
+  brief: string;
+}
+
 export type TraceEvent =
   | ThoughtTraceEvent
   | ActionTraceEvent
@@ -74,7 +81,8 @@ export type TraceEvent =
   | PlanTraceEvent
   | CritiqueTraceEvent
   | ReflectionCritiqueTraceEvent
-  | AnswerTraceEvent;
+  | AnswerTraceEvent
+  | HandoffTraceEvent;
 
 export type ReasoningTraceEvent = TraceEvent;
 
@@ -94,11 +102,10 @@ export interface SummarizeTraceEvent {
 }
 
 /**
- * The three strategy nodes of the production graph (feature 015). These are also the keys used to
- * select a strategy: `react` and `plan-and-execute` are `StrategyRegistry` keys, and `reflection`
- * wraps a base strategy with `withReflection`.
+ * The strategy nodes of the production graph. The base strategy routes are `react`,
+ * `plan-and-execute`, and `team`; `reflection` wraps a react or plan-and-execute strategy.
  */
-export type RouteName = "react" | "plan-and-execute" | "reflection";
+export type RouteName = "react" | "plan-and-execute" | "team" | "reflection";
 
 /** The step of the production graph that produced a trace event (feature 015). */
 export type GraphNodeName = "context" | "router" | RouteName | "response";
@@ -154,7 +161,7 @@ export interface RouteDecision {
   reason: string;
   override: boolean;
   /** The base strategy reflection wraps; set only when `route === "reflection"`. */
-  reflectionBase?: "react" | "plan-and-execute";
+  reflectionBase?: "react" | "plan-and-execute" | "team";
   llmCalls: number;
 }
 

@@ -40,6 +40,16 @@ test("validates request-state response aggregate constraints and null groups", (
         p50DurationMs: 42,
         p95DurationMs: 42,
       },
+      {
+        route: "team",
+        total: 1,
+        errors: 0,
+        promptTokens: 17,
+        requestsWithPromptTokens: 1,
+        cost: null,
+        p50DurationMs: 42,
+        p95DurationMs: 42,
+      },
     ],
     byModel: [
       {

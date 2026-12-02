@@ -5,15 +5,23 @@ import type { RequestStateRecord } from "./request-state.ts";
 export const requestStatusSchema = z.enum(["ok", "error"]);
 export type RequestStatus = z.infer<typeof requestStatusSchema>;
 
-const routeSchema = z.enum(["react", "plan-and-execute", "reflection"]);
+const routeSchema = z.enum(["react", "plan-and-execute", "team", "reflection"]);
 const graphNodeSchema = z.enum([
   "context",
   "router",
   "react",
   "plan-and-execute",
+  "team",
   "reflection",
   "response",
 ]);
+const handoffPayloadSchema = z.object({
+  type: z.literal("handoff"),
+  node: z.literal("team"),
+  from: z.literal("supervisor"),
+  to: z.enum(["analista", "planejador", "executor", "done"]),
+  brief: z.string().trim().min(1),
+}).strict();
 
 export const requestRecordSchema = z
   .object({
@@ -40,6 +48,23 @@ export const requestTraceEventSchema = z.object({
   sequence: z.number().int().nonnegative(),
   node: graphNodeSchema,
   payload: z.record(z.string(), z.unknown()),
+}).superRefine((event, ctx) => {
+  if (event.payload.type === "handoff") {
+    if (!handoffPayloadSchema.safeParse(event.payload).success) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["payload"],
+        message: "Invalid handoff trace event.",
+      });
+    }
+    if (event.node !== "team") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["node"],
+        message: "Handoff events must use the team node.",
+      });
+    }
+  }
 });
 export type RequestTraceEvent = z.infer<typeof requestTraceEventSchema>;
 

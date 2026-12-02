@@ -36,12 +36,20 @@ const nodeSchema = z.enum([
   "router",
   "react",
   "plan-and-execute",
+  "team",
   "reflection",
   "response",
 ]);
 
 const traceEventSchema = z.union([
   z.object({ type: z.literal("thought"), node: nodeSchema, content: z.string() }),
+  z.object({
+    type: z.literal("handoff"),
+    node: z.literal("team"),
+    from: z.literal("supervisor"),
+    to: z.enum(["analista", "planejador", "executor", "done"]),
+    brief: z.string().trim().min(1),
+  }).strict(),
   z.object({
     type: z.literal("action"),
     node: nodeSchema,
@@ -85,7 +93,7 @@ const traceEventSchema = z.union([
   z.object({
     type: z.literal("route"),
     node: nodeSchema,
-    route: z.enum(["react", "plan-and-execute", "reflection"]),
+    route: z.enum(["react", "plan-and-execute", "team", "reflection"]),
     reason: z.string().min(1).max(281),
     override: z.boolean(),
   }),

@@ -1280,10 +1280,41 @@ test("POST /chat answers 500 for a trace event with a missing or unknown node", 
   }
 });
 
+test("POST /chat rejects malformed handoff events", async () => {
+  const invalidHandoffs = [
+    { type: "handoff", node: "team", from: "analista", to: "done", brief: "x" },
+    { type: "handoff", node: "team", from: "supervisor", to: "unknown", brief: "x" },
+    { type: "handoff", node: "team", from: "supervisor", to: "done", brief: "" },
+    { type: "handoff", node: "react", from: "supervisor", to: "done", brief: "x" },
+  ];
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    for (const event of invalidHandoffs) {
+      const running = await listen(createChatApp({ chatService: serviceReturningTrace([event]) }));
+      try {
+        const response = await postChat(running.url, { message: "Check alerts" });
+        assert.equal(response.status, 500, JSON.stringify(event));
+      } finally {
+        await close(running.server);
+      }
+    }
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
 test("POST /chat accepts a trace with the route event and every node value", async () => {
   const trace = [
-    validRouteEvent,
-    { type: "answer", node: "react", content: "ok" },
+    { ...validRouteEvent, route: "team" as const },
+    {
+      type: "handoff" as const,
+      node: "team" as const,
+      from: "supervisor" as const,
+      to: "analista" as const,
+      brief: "Collect factual evidence.",
+    },
+    { type: "answer" as const, node: "team" as const, content: "ok" },
   ];
   const running = await listen(createChatApp({ chatService: serviceReturningTrace(trace) }));
   try {

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { ChatTraceEvent } from "../agents/types.ts";
-import type { RequestRecord } from "../models/request-store.ts";
+import { requestTraceEventSchema, type RequestRecord } from "../models/request-store.ts";
 import { SqliteRequestStore } from "./sqlite-request-store.ts";
 
 const REQUEST_ID = "89f93751-e0c9-4c8d-b607-371150e479d4";
@@ -115,6 +115,169 @@ test("request and ordered trace survive reopening the database", async () => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("team route and ordered handoff events round-trip through SQLite", async () => {
+  const store = new SqliteRequestStore(":memory:");
+  const teamTrace: ChatTraceEvent[] = [
+    {
+      type: "route",
+      node: "router",
+      route: "team",
+      reason: "Coordinate the work.",
+      override: true,
+    },
+    {
+      type: "handoff",
+      node: "team",
+      from: "supervisor",
+      to: "analista",
+      brief: "Collect factual evidence.",
+    },
+    {
+      type: "handoff",
+      node: "team",
+      from: "supervisor",
+      to: "done",
+      brief: "The evidence is summarized.",
+    },
+    { type: "answer", node: "team", content: "The evidence is summarized." },
+  ];
+  try {
+    await store.save(request({ route: "team" }), teamTrace);
+    const stored = await store.get(REQUEST_ID);
+
+    assert.equal(stored?.request.route, "team");
+    assert.deepEqual(stored?.trace.map(({ sequence, payload }) => ({ sequence, payload })), [
+      { sequence: 0, payload: teamTrace[0] },
+      { sequence: 1, payload: teamTrace[1] },
+      { sequence: 2, payload: teamTrace[2] },
+      { sequence: 3, payload: teamTrace[3] },
+    ]);
+  } finally {
+    store.close();
+  }
+});
+
+test("migrates the previous SQLite route and node constraints without losing requests", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "opspilot-requests-migration-"));
+  const path = join(directory, "ops.db");
+  const legacyDb = new DatabaseSync(path);
+  let legacyDbOpen = true;
+  const legacyRequest = request();
+  const legacyRouteEvent = {
+    type: "route",
+    node: "router",
+    route: "react",
+    reason: "Legacy route remains available.",
+    override: false,
+  };
+  try {
+    legacyDb.exec(`
+      CREATE TABLE requests (
+        id TEXT PRIMARY KEY,
+        user_id TEXT,
+        route TEXT CHECK (route IS NULL OR route IN ('react','plan-and-execute','reflection')),
+        model_used TEXT,
+        prompt_tokens INTEGER,
+        latency_ms REAL,
+        status TEXT NOT NULL CHECK (status IN ('ok','error')),
+        status_code INTEGER NOT NULL,
+        duration_ms REAL NOT NULL,
+        started_at TEXT NOT NULL,
+        completed_at TEXT NOT NULL,
+        metrics_json TEXT
+      );
+      CREATE TABLE trace_events (
+        request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+        sequence INTEGER NOT NULL,
+        node TEXT NOT NULL CHECK (
+          node IN ('context','router','react','plan-and-execute','reflection','response')
+        ),
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY (request_id, sequence)
+      );
+      CREATE INDEX idx_requests_started_at ON requests(started_at);
+    `);
+    legacyDb.prepare(`
+      INSERT INTO requests
+        (id, user_id, route, model_used, prompt_tokens, latency_ms, status, status_code,
+         duration_ms, started_at, completed_at, metrics_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      legacyRequest.id,
+      legacyRequest.userId,
+      legacyRequest.route,
+      legacyRequest.modelUsed,
+      legacyRequest.promptTokens,
+      legacyRequest.latencyMs,
+      legacyRequest.status,
+      legacyRequest.statusCode,
+      legacyRequest.durationMs,
+      legacyRequest.startedAt,
+      legacyRequest.completedAt,
+      JSON.stringify(legacyRequest.metrics),
+    );
+    legacyDb.prepare(`
+      INSERT INTO trace_events (request_id, sequence, node, event_type, payload_json)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(
+      REQUEST_ID,
+      0,
+      "router",
+      "route",
+      JSON.stringify(legacyRouteEvent),
+    );
+    legacyDb.close();
+    legacyDbOpen = false;
+
+    const store = new SqliteRequestStore(path);
+    try {
+      assert.deepEqual((await store.get(REQUEST_ID))?.request, legacyRequest);
+      assert.deepEqual((await store.get(REQUEST_ID))?.trace, [
+        { sequence: 0, node: "router", payload: legacyRouteEvent },
+      ]);
+      const newRequest = request({
+        id: "c10d251d-37a0-4b9e-9dcf-57cc85d96e8e",
+        route: "team",
+      });
+      await store.save(newRequest, [
+        {
+          type: "handoff",
+          node: "team",
+          from: "supervisor",
+          to: "done",
+          brief: "Migration preserved the database.",
+        },
+      ]);
+      assert.equal((await store.get(newRequest.id))?.trace[0]?.node, "team");
+    } finally {
+      store.close();
+    }
+  } finally {
+    if (legacyDbOpen) {
+      legacyDb.close();
+    }
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("request trace schema rejects a handoff with the wrong node", () => {
+  assert.equal(
+    requestTraceEventSchema.safeParse({
+      sequence: 0,
+      node: "react",
+      payload: {
+        type: "handoff",
+        node: "react",
+        from: "supervisor",
+        to: "done",
+        brief: "Not a team event.",
+      },
+    }).success,
+    false,
+  );
 });
 
 test("lists only request metadata inside the inclusive start-time range", async () => {

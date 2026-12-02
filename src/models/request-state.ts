@@ -31,7 +31,7 @@ export function sinceDurationToMilliseconds(since: SinceDuration): number {
 }
 
 export const requestStateRecordSchema = z.object({
-  route: z.enum(["react", "plan-and-execute", "reflection"]).nullable(),
+  route: z.enum(["react", "plan-and-execute", "team", "reflection"]).nullable(),
   modelUsed: z.string().min(1).nullable(),
   promptTokens: z.number().int().nonnegative().nullable(),
   status: z.enum(["ok", "error"]),
@@ -59,7 +59,7 @@ export const requestStateSummarySchema = requestStateAggregateSchema.extend({
 export type RequestStateSummary = z.infer<typeof requestStateSummarySchema>;
 
 export const routeSummarySchema = requestStateAggregateSchema.extend({
-  route: z.enum(["react", "plan-and-execute", "reflection"]).nullable(),
+  route: z.enum(["react", "plan-and-execute", "team", "reflection"]).nullable(),
 });
 export type RouteSummary = z.infer<typeof routeSummarySchema>;
 

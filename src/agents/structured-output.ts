@@ -12,7 +12,10 @@ export type StructuredOutputStage =
   | "Plan-and-Execute replanner"
   | "Reflection critic"
   | "Learning reflector"
-  | "Strategy router";
+  | "Strategy router"
+  | "Team supervisor"
+  | "Team planner"
+  | "Team executor";
 
 /**
  * A structured-output call that could not produce a valid result (feature 015). `llmCalls` is the

@@ -50,6 +50,68 @@ interface RequestStateRow {
 const requestIdSchema = z.uuid();
 const metricsSchema = z.record(z.string(), z.unknown()).nullable();
 
+function createRequestTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS requests (
+      id TEXT PRIMARY KEY,
+      user_id TEXT,
+      route TEXT CHECK (route IS NULL OR route IN ('react','plan-and-execute','team','reflection')),
+      model_used TEXT,
+      prompt_tokens INTEGER CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0),
+      latency_ms REAL CHECK (latency_ms IS NULL OR latency_ms >= 0),
+      status TEXT NOT NULL CHECK (status IN ('ok','error')),
+      status_code INTEGER NOT NULL CHECK (status_code BETWEEN 100 AND 599),
+      duration_ms REAL NOT NULL CHECK (duration_ms >= 0),
+      started_at TEXT NOT NULL,
+      completed_at TEXT NOT NULL,
+      metrics_json TEXT
+    );
+    CREATE TABLE IF NOT EXISTS trace_events (
+      request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+      sequence INTEGER NOT NULL CHECK (sequence >= 0),
+      node TEXT NOT NULL CHECK (
+        node IN ('context','router','react','plan-and-execute','team','reflection','response')
+      ),
+      event_type TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      PRIMARY KEY (request_id, sequence)
+    );
+    CREATE INDEX IF NOT EXISTS idx_requests_started_at ON requests(started_at);
+  `);
+}
+
+function migrateTeamRequestSchema(db: DatabaseSync): void {
+  db.exec("PRAGMA foreign_keys = OFF");
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    db.exec(`
+      ALTER TABLE trace_events RENAME TO trace_events_legacy;
+      ALTER TABLE requests RENAME TO requests_legacy;
+      DROP INDEX IF EXISTS idx_requests_started_at;
+    `);
+    createRequestTables(db);
+    db.exec(`
+      INSERT INTO requests
+        (id, user_id, route, model_used, prompt_tokens, latency_ms, status, status_code,
+         duration_ms, started_at, completed_at, metrics_json)
+      SELECT id, user_id, route, model_used, prompt_tokens, latency_ms, status, status_code,
+             duration_ms, started_at, completed_at, metrics_json
+      FROM requests_legacy;
+      INSERT INTO trace_events (request_id, sequence, node, event_type, payload_json)
+      SELECT request_id, sequence, node, event_type, payload_json
+      FROM trace_events_legacy;
+      DROP TABLE trace_events_legacy;
+      DROP TABLE requests_legacy;
+    `);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON");
+  }
+}
+
 function serializeJson(value: unknown): string {
   const serialized = JSON.stringify(value);
   if (serialized === undefined) {
@@ -76,33 +138,16 @@ export class SqliteRequestStore implements RequestStore {
     }
 
     this.db.exec("PRAGMA foreign_keys = ON");
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS requests (
-        id TEXT PRIMARY KEY,
-        user_id TEXT,
-        route TEXT CHECK (route IS NULL OR route IN ('react','plan-and-execute','reflection')),
-        model_used TEXT,
-        prompt_tokens INTEGER CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0),
-        latency_ms REAL CHECK (latency_ms IS NULL OR latency_ms >= 0),
-        status TEXT NOT NULL CHECK (status IN ('ok','error')),
-        status_code INTEGER NOT NULL CHECK (status_code BETWEEN 100 AND 599),
-        duration_ms REAL NOT NULL CHECK (duration_ms >= 0),
-        started_at TEXT NOT NULL,
-        completed_at TEXT NOT NULL,
-        metrics_json TEXT
-      );
-      CREATE TABLE IF NOT EXISTS trace_events (
-        request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
-        sequence INTEGER NOT NULL CHECK (sequence >= 0),
-        node TEXT NOT NULL CHECK (
-          node IN ('context','router','react','plan-and-execute','reflection','response')
-        ),
-        event_type TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        PRIMARY KEY (request_id, sequence)
-      );
-      CREATE INDEX IF NOT EXISTS idx_requests_started_at ON requests(started_at);
-    `);
+    createRequestTables(this.db);
+    const requestTable = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'requests'")
+      .get() as { sql: string } | undefined;
+    const traceTable = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trace_events'")
+      .get() as { sql: string } | undefined;
+    if (!requestTable?.sql.includes("'team'") || !traceTable?.sql.includes("'team'")) {
+      migrateTeamRequestSchema(this.db);
+    }
 
     this.insertRequest = this.db.prepare(`
       INSERT INTO requests
