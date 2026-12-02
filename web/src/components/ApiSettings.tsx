@@ -16,6 +16,28 @@ export function ApiSettings({
 
   useEffect(() => closeRef.current?.focus(), []);
 
+  async function pasteApiUrl() {
+    setError('');
+    if (typeof navigator.clipboard?.readText !== 'function') {
+      setError('A leitura da área de transferência não está disponível. Cole a URL manualmente.');
+      return;
+    }
+
+    let clipboardText: string;
+    try {
+      clipboardText = await navigator.clipboard.readText();
+    } catch {
+      setError('Não foi possível ler a área de transferência. Verifique a permissão ou cole a URL manualmente.');
+      return;
+    }
+
+    try {
+      setValue(normalizeApiBase(clipboardText));
+    } catch {
+      setError('A área de transferência não contém uma URL HTTP ou HTTPS válida.');
+    }
+  }
+
   function submit(event: React.FormEvent) {
     event.preventDefault();
     try {
@@ -58,12 +80,18 @@ export function ApiSettings({
             id="api-url"
             type="url"
             value={value}
-            onChange={(event) => setValue(event.target.value)}
+            onChange={(event) => {
+              setValue(event.target.value);
+              setError('');
+            }}
             aria-invalid={error ? 'true' : 'false'}
             aria-describedby={error ? 'api-url-error' : 'api-url-help'}
           />
+          <button type="button" onClick={() => void pasteApiUrl()}>
+            Colar URL copiada
+          </button>
           <p id="api-url-help">Exemplo: http://localhost:3000</p>
-          {error ? <p id="api-url-error" className="error-text">{error}</p> : null}
+          {error ? <p id="api-url-error" className="error-text" role="alert">{error}</p> : null}
           <p className="effective-base">Base efetiva: {effectiveBase}</p>
           <button type="submit">Salvar</button>
         </form>
