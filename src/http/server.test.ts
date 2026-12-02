@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import test from "node:test";
+import test, { after } from "node:test";
 import type { Express } from "express";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
+import { createLogger, type Logger } from "../obs/logger.ts";
+import { SqliteRequestStore } from "../store/sqlite-request-store.ts";
 import { angleFor, angleVector, createTableEmbedder } from "../memory/fake-embedder.ts";
 import { SqliteMemoryStore } from "../memory/memory-store.ts";
 import {
@@ -15,7 +17,8 @@ import { StructuredOutputError } from "../agents/structured-output.ts";
 import { createStrategyRouter, NO_ROUTER_REASON } from "../agents/strategy-router.ts";
 import { SqliteConversationStore } from "../store/sqlite-conversation-store.ts";
 import type { ReasoningResult, ReasoningStrategy } from "../agents/types.ts";
-import { createChatApp, findModelUnavailable } from "./server.ts";
+import type { RequestStore } from "../models/request-store.ts";
+import { createChatApp as createChatAppCore, findModelUnavailable, type ChatAppOptions } from "./server.ts";
 
 const fakeResult: ReasoningResult = {
   answer: "The fake strategy completed.",
@@ -24,6 +27,29 @@ const fakeResult: ReasoningResult = {
 };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const requestStores: RequestStore[] = [];
+const testLogger: Logger = createLogger({ write: () => {} });
+
+function createChatApp(
+  options: Omit<ChatAppOptions, "requestStore"> & {
+    requestStore?: ChatAppOptions["requestStore"];
+    logger?: Logger;
+  },
+): Express {
+  const requestStore = options.requestStore ?? new SqliteRequestStore(":memory:");
+  requestStores.push(requestStore);
+  return createChatAppCore({
+    ...options,
+    requestStore,
+    logger: options.logger ?? testLogger,
+  });
+}
+
+after(() => {
+  for (const store of requestStores) {
+    store.close();
+  }
+});
 
 /** Throwaway conversation storage: tests never touch data/opspilot.db. */
 function memoryConversations(): SqliteConversationStore {
@@ -63,6 +89,57 @@ async function postChat(url: string, body: unknown): Promise<Response> {
   });
 }
 
+async function bodyWithoutRequestId(response: Response): Promise<unknown> {
+  const body: unknown = await response.json();
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return body;
+  }
+  return Object.fromEntries(Object.entries(body).filter(([key]) => key !== "requestId"));
+}
+
+test("CORS allowlists exact browser origins and serves /opspilot/chat", async () => {
+  const previous = process.env.OPSPILOT_CORS_ORIGINS;
+  process.env.OPSPILOT_CORS_ORIGINS = "http://localhost:5173";
+  try {
+    const calls: Array<{ name: string; input: unknown }> = [];
+    const strategies = new Map<string, ReasoningStrategy>([
+      ["react", fakeStrategy("react", calls)],
+    ]);
+    const app = createChatApp({
+      chatService: createChatService({ strategies, conversations: memoryConversations() }),
+    });
+    const running = await listen(app);
+    try {
+      const preflight = await fetch(`${running.url}/opspilot/chat`, {
+        method: "OPTIONS",
+        headers: { origin: "http://localhost:5173" },
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(
+        preflight.headers.get("access-control-allow-origin"),
+        "http://localhost:5173",
+      );
+
+      const prefixed = await fetch(`${running.url}/opspilot/chat`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "http://localhost:5173",
+        },
+        body: JSON.stringify({ message: "list alerts" }),
+      });
+      assert.equal(prefixed.status, 200);
+      assert.equal(calls.length, 1);
+      assert.equal(prefixed.headers.get("access-control-allow-origin"), "http://localhost:5173");
+    } finally {
+      await close(running.server);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.OPSPILOT_CORS_ORIGINS;
+    else process.env.OPSPILOT_CORS_ORIGINS = previous;
+  }
+});
+
 function fakeStrategy(
   name: string,
   calls: Array<{ name: string; input: unknown }>,
@@ -96,7 +173,9 @@ test("POST /chat without a router runs react and returns the strategy result sha
     const body = await response.json();
 
     assert.equal(response.status, 200);
-    assert.deepEqual(Object.keys(body), ["conversationId", "answer", "trace", "metrics"]);
+    assert.deepEqual(Object.keys(body), ["conversationId", "answer", "trace", "metrics", "requestId"]);
+    assert.match(body.requestId, UUID);
+    assert.equal(response.headers.get("X-request-Id"), body.requestId);
     assert.match(body.conversationId, UUID);
     assert.deepEqual(
       { answer: body.answer, trace: body.trace, metrics: body.metrics },
@@ -143,6 +222,250 @@ test("POST /chat without a router runs react and returns the strategy result sha
         },
       },
     ]);
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("POST /chat persists request metadata and correlates success and handled errors", async () => {
+  const requestStore = new SqliteRequestStore(":memory:");
+  const app = createChatApp({
+    requestStore,
+    chatService: {
+      async run() {
+        return {
+          conversationId: "f873a23e-9158-48a5-b208-f5be8fcf095a",
+          answer: "The fake strategy completed.",
+          trace: [
+            { type: "route" as const, node: "router" as const, route: "react" as const, reason: "test", override: false },
+            { type: "answer" as const, node: "react" as const, content: "The fake strategy completed." },
+          ],
+          metrics: {
+            llmCalls: 1,
+            latencyMs: 42,
+            historyMessages: 0,
+            recalledMemories: 0,
+            modelUsed: "test-model",
+            promptTokens: 23,
+            contextBreakdown: {
+              method: "chars/4" as const,
+              instructions: 0,
+              tools: 0,
+              memories: 0,
+              summary: 0,
+              history: 0,
+              message: 0,
+              total: 0,
+            },
+            contextTrim: {
+              historyMessagesDropped: 0,
+              memoriesDropped: 0,
+              summaryTruncated: false,
+            },
+          },
+        };
+      },
+    },
+  });
+  const running = await listen(app);
+
+  try {
+    const response = await postChat(running.url, { message: "Check alerts", userId: "operator-1" });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("X-request-Id"), body.requestId);
+    assert.match(body.requestId, UUID);
+
+    const stored = await requestStore.get(body.requestId);
+    assert.ok(stored);
+    assert.equal(stored.request.userId, "operator-1");
+    assert.equal(stored.request.route, "react");
+    assert.equal(stored.request.modelUsed, "test-model");
+    assert.equal(stored.request.promptTokens, 23);
+    assert.equal(stored.request.status, "ok");
+    assert.equal(stored.request.statusCode, 200);
+    assert.equal(stored.request.metrics?.promptTokens, 23);
+    assert.deepEqual(stored.trace.map((event) => event.sequence), [0, 1]);
+
+    const malformed = await fetch(`${running.url}/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{",
+    });
+    const malformedBody = await malformed.json();
+    assert.equal(malformed.status, 400);
+    assert.equal(malformed.headers.get("X-request-Id"), malformedBody.requestId);
+    const malformedStored = await requestStore.get(malformedBody.requestId);
+    assert.ok(malformedStored);
+    assert.equal(malformedStored.request.status, "error");
+    assert.equal(malformedStored.request.statusCode, 400);
+    assert.equal(malformedStored.request.userId, null);
+    assert.deepEqual(malformedStored.trace, []);
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("GET /requests/:id returns a validated record and trace in sequence order", async () => {
+  const requestStore = new SqliteRequestStore(":memory:");
+  const requestId = "89f93751-e0c9-4c8d-b607-371150e479d4";
+  await requestStore.save(
+    {
+      id: requestId,
+      userId: "operator-1",
+      route: "react",
+      modelUsed: "test-model",
+      promptTokens: 17,
+      latencyMs: 42,
+      status: "ok",
+      statusCode: 200,
+      durationMs: 50,
+      startedAt: "2026-12-02T10:00:00.000Z",
+      completedAt: "2026-12-02T10:00:00.050Z",
+      metrics: { llmCalls: 1, promptTokens: 17 },
+    },
+    [
+      {
+        type: "route",
+        node: "router",
+        route: "react",
+        reason: "selected",
+        override: false,
+      },
+      { type: "answer", node: "react", content: "done" },
+    ],
+  );
+  const app = createChatApp({ requestStore, chatService: { async run() { return fakeResult; } } });
+  const running = await listen(app);
+
+  try {
+    const response = await fetch(`${running.url}/requests/${requestId}`);
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(body.request.id, requestId);
+    assert.deepEqual(body.trace.map((event: { sequence: number }) => event.sequence), [0, 1]);
+    assert.deepEqual(body.trace.map((event: { node: string }) => event.node), ["router", "react"]);
+
+    await requestStore.save(
+      {
+        id: "c52e733e-2467-4e8d-a5a2-425a22a1d37f",
+        userId: null,
+        route: null,
+        modelUsed: null,
+        promptTokens: null,
+        latencyMs: null,
+        status: "error",
+        statusCode: 400,
+        durationMs: 1,
+        startedAt: "2026-12-02T10:00:00.000Z",
+        completedAt: "2026-12-02T10:00:00.001Z",
+        metrics: null,
+      },
+      [],
+    );
+    const empty = await fetch(
+      `${running.url}/requests/c52e733e-2467-4e8d-a5a2-425a22a1d37f`,
+    );
+    assert.deepEqual((await empty.json()).trace, []);
+
+    const invalid = await fetch(`${running.url}/requests/not-a-uuid`);
+    assert.equal(invalid.status, 400);
+    const unknown = await fetch(
+      `${running.url}/requests/25c42c7e-b76c-4c37-a681-20ef2e83bcb6`,
+    );
+    assert.equal(unknown.status, 404);
+    assert.deepEqual(await unknown.json(), { error: "Request not found" });
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("HTTP request logs contain event metadata but never conversation or error payloads", async () => {
+  const lines: string[] = [];
+  const requestStore = new SqliteRequestStore(":memory:");
+  let calls = 0;
+  const app = createChatApp({
+    requestStore,
+    logger: createLogger({
+      now: () => new Date("2026-12-02T10:00:00.000Z"),
+      write: (line) => lines.push(line),
+    }),
+    chatService: {
+      async run() {
+        calls += 1;
+        if (calls === 2) {
+          throw new Error("private provider response");
+        }
+        return {
+          conversationId: "f873a23e-9158-48a5-b208-f5be8fcf095a",
+          answer: "private answer",
+          trace: [
+            {
+              type: "route" as const,
+              node: "router" as const,
+              route: "react" as const,
+              reason: "selected",
+              override: false,
+            },
+            { type: "answer" as const, node: "react" as const, content: "private answer" },
+          ],
+          metrics: {
+            llmCalls: 1,
+            latencyMs: 42,
+            historyMessages: 0,
+            recalledMemories: 0,
+            modelUsed: "test-model",
+            promptTokens: 23,
+            contextBreakdown: {
+              method: "chars/4" as const,
+              instructions: 0,
+              tools: 0,
+              memories: 0,
+              summary: 0,
+              history: 0,
+              message: 0,
+              total: 0,
+            },
+            contextTrim: {
+              historyMessagesDropped: 0,
+              memoriesDropped: 0,
+              summaryTruncated: false,
+            },
+          },
+        };
+      },
+    },
+  });
+  const running = await listen(app);
+
+  try {
+    const success = await postChat(running.url, { message: "private conversation" });
+    const successBody = await success.json();
+    assert.equal(success.status, 200);
+    const failed = await postChat(running.url, {
+      message: "private failing conversation",
+      userId: "operator-2",
+    });
+    const failedBody = await failed.clone().json();
+    assert.equal(failed.status, 500);
+    assert.equal(failed.headers.get("X-request-Id"), failedBody.requestId);
+    const failedRecord = await requestStore.get(failedBody.requestId);
+    assert.equal(failedRecord?.request.status, "error");
+    assert.equal(failedRecord?.request.statusCode, 500);
+    assert.equal(failedRecord?.request.userId, "operator-2");
+
+    assert.equal(lines.length, 2);
+    const events = lines.map((line) => JSON.parse(line));
+    assert.deepEqual(events.map((event) => event.event), [
+      "chat.request.completed",
+      "chat.request.failed",
+    ]);
+    assert.equal(events[0].requestId, successBody.requestId);
+    assert.equal(events[0].tokens, 23);
+    assert.equal(events[0].node, "response");
+    assert.equal(events[1].errorType, "ChatProcessingError");
+    assert.ok(lines.every((line) => !line.includes("private")));
+    assert.ok(lines.every((line) => !line.includes("private answer")));
   } finally {
     await close(running.server);
   }
@@ -271,6 +594,7 @@ test("POST /chat reflects the default strategy when strategy is omitted", async 
 
 test("POST /chat reports validation, strategy, and timeout errors without a late response", async () => {
   let invocations = 0;
+  const requestStore = new SqliteRequestStore(":memory:");
   const strategies = new Map<string, ReasoningStrategy>([
     [
       "react",
@@ -284,29 +608,39 @@ test("POST /chat reports validation, strategy, and timeout errors without a late
     ],
   ]);
   const app = createChatApp({
+    requestStore,
     chatService: createChatService({ strategies, conversations: memoryConversations() }),
   });
   const running = await listen(app);
 
   try {
     const invalid = await postChat(running.url, { message: "   " });
+    const invalidBody = await invalid.json();
     assert.equal(invalid.status, 400);
-    assert.ok(Array.isArray((await invalid.json()).issues));
+    assert.ok(Array.isArray(invalidBody.issues));
+    assert.equal(invalid.headers.get("X-request-Id"), invalidBody.requestId);
+    assert.equal((await requestStore.get(invalidBody.requestId))?.request.statusCode, 400);
 
     const malformed = await fetch(`${running.url}/chat`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{",
     });
+    const malformedBody = await malformed.json();
     assert.equal(malformed.status, 400);
-    assert.ok(Array.isArray((await malformed.json()).issues));
+    assert.ok(Array.isArray(malformedBody.issues));
+    assert.equal(malformed.headers.get("X-request-Id"), malformedBody.requestId);
+    assert.equal((await requestStore.get(malformedBody.requestId))?.request.statusCode, 400);
 
     const invalidReflect = await postChat(running.url, {
       message: "Check alerts",
       reflect: "true",
     });
+    const invalidReflectBody = await invalidReflect.json();
     assert.equal(invalidReflect.status, 400);
-    assert.ok(Array.isArray((await invalidReflect.json()).issues));
+    assert.ok(Array.isArray(invalidReflectBody.issues));
+    assert.equal(invalidReflect.headers.get("X-request-Id"), invalidReflectBody.requestId);
+    assert.equal((await requestStore.get(invalidReflectBody.requestId))?.request.statusCode, 400);
 
     const unknown = await postChat(running.url, {
       message: "Check alerts",
@@ -315,7 +649,10 @@ test("POST /chat reports validation, strategy, and timeout errors without a late
     });
     assert.equal(unknown.status, 422);
     assert.equal(invocations, 0);
-    assert.deepEqual(await unknown.json(), {
+    const unknownBody = await unknown.clone().json();
+    assert.equal(unknown.headers.get("X-request-Id"), unknownBody.requestId);
+    assert.equal((await requestStore.get(unknownBody.requestId))?.request.statusCode, 422);
+    assert.deepEqual(await bodyWithoutRequestId(unknown), {
       error: "Unknown strategy",
       strategy: "missing",
     });
@@ -328,7 +665,9 @@ test("POST /chat reports validation, strategy, and timeout errors without a late
     await close(running.server);
   }
 
+  const failedRequestStore = new SqliteRequestStore(":memory:");
   const failedApp = createChatApp({
+    requestStore: failedRequestStore,
     chatService: {
       async run() {
         throw new Error("Strategy execution failed.");
@@ -341,8 +680,11 @@ test("POST /chat reports validation, strategy, and timeout errors without a late
   console.error = () => {};
   try {
     const failed = await postChat(failedRunning.url, { message: "Check alerts" });
+    const failedBody = await failed.clone().json();
     assert.equal(failed.status, 500);
-    assert.deepEqual(await failed.json(), { error: "Chat processing failed" });
+    assert.equal(failed.headers.get("X-request-Id"), failedBody.requestId);
+    assert.equal((await failedRequestStore.get(failedBody.requestId))?.request.statusCode, 500);
+    assert.deepEqual(await bodyWithoutRequestId(failed), { error: "Chat processing failed" });
   } finally {
     console.error = originalConsoleError;
     await close(failedRunning.server);
@@ -366,7 +708,7 @@ test("POST /chat reports validation, strategy, and timeout errors without a late
       message: "Check alerts",
     });
     assert.equal(invalidOutput.status, 500);
-    assert.deepEqual(await invalidOutput.json(), {
+    assert.deepEqual(await bodyWithoutRequestId(invalidOutput), {
       error: "Chat processing failed",
     });
   } finally {
@@ -374,8 +716,10 @@ test("POST /chat reports validation, strategy, and timeout errors without a late
     await close(invalidOutputRunning.server);
   }
 
+  const lateRequestStore = new SqliteRequestStore(":memory:");
   const lateApp = createChatApp({
     timeoutMs: 5,
+    requestStore: lateRequestStore,
     chatService: {
       async run() {
         await new Promise((resolve) => setTimeout(resolve, 25));
@@ -387,8 +731,11 @@ test("POST /chat reports validation, strategy, and timeout errors without a late
 
   try {
     const response = await postChat(lateRunning.url, { message: "Slow request" });
+    const responseBody = await response.clone().json();
     assert.equal(response.status, 504);
-    assert.deepEqual(await response.json(), { error: "Request timed out" });
+    assert.equal(response.headers.get("X-request-Id"), responseBody.requestId);
+    assert.equal((await lateRequestStore.get(responseBody.requestId))?.request.statusCode, 504);
+    assert.deepEqual(await bodyWithoutRequestId(response), { error: "Request timed out" });
     await new Promise((resolve) => setTimeout(resolve, 40));
   } finally {
     await close(lateRunning.server);
@@ -485,7 +832,7 @@ test("POST /chat rejects a malformed conversationId with 400 and an unknown one 
     const unknownId = globalThis.crypto.randomUUID();
     const unknown = await postChat(running.url, { message: "x", conversationId: unknownId });
     assert.equal(unknown.status, 404);
-    assert.deepEqual(await unknown.json(), { error: "Conversation not found", conversationId: unknownId });
+    assert.deepEqual(await bodyWithoutRequestId(unknown), { error: "Conversation not found", conversationId: unknownId });
     assert.equal(calls.length, 0);
     assert.equal(await conversations.exists(unknownId), false);
   } finally {
@@ -663,7 +1010,7 @@ test("POST /chat answers 500 for an invalid contextBreakdown", async () => {
       try {
         const response = await postChat(running.url, { message: "Check alerts" });
         assert.equal(response.status, 500, JSON.stringify(contextBreakdown));
-        assert.deepEqual(await response.json(), { error: "Chat processing failed" });
+        assert.deepEqual(await bodyWithoutRequestId(response), { error: "Chat processing failed" });
       } finally {
         await close(running.server);
       }
@@ -724,7 +1071,7 @@ test("POST /chat answers 500 for a malformed contextTrim", async () => {
       try {
         const response = await postChat(running.url, { message: "Check alerts" });
         assert.equal(response.status, 500, JSON.stringify(trim));
-        assert.deepEqual(await response.json(), { error: "Chat processing failed" });
+        assert.deepEqual(await bodyWithoutRequestId(response), { error: "Chat processing failed" });
       } finally {
         await close(running.server);
       }
@@ -809,7 +1156,7 @@ test("POST /chat answers 500 for a malformed summarize event", async () => {
       try {
         const response = await postChat(running.url, { message: "Check alerts" });
         assert.equal(response.status, 500, JSON.stringify(event));
-        assert.deepEqual(await response.json(), { error: "Chat processing failed" });
+        assert.deepEqual(await bodyWithoutRequestId(response), { error: "Chat processing failed" });
       } finally {
         await close(running.server);
       }
@@ -1063,7 +1410,7 @@ test("POST /chat answers 503 when no model is available", async () => {
         const response = await postChat(running.url, { message: "hi" });
         assert.equal(response.status, 503, String(error));
         // The body carries no model ids or provider text.
-        assert.deepEqual(await response.json(), { error: "Model unavailable" });
+        assert.deepEqual(await bodyWithoutRequestId(response), { error: "Model unavailable" });
       } finally {
         await close(running.server);
       }
@@ -1088,7 +1435,7 @@ test("a request that times out keeps its 504 even when the model was unavailable
   try {
     const response = await postChat(running.url, { message: "hi" });
     assert.equal(response.status, 504);
-    assert.deepEqual(await response.json(), { error: "Request timed out" });
+    assert.deepEqual(await bodyWithoutRequestId(response), { error: "Request timed out" });
     await new Promise((resolve) => setTimeout(resolve, 40));
   } finally {
     await close(running.server);
@@ -1125,4 +1472,221 @@ test("findModelUnavailable handles a self-referencing cause without looping", ()
 
   const wrapped = new Error("outer", { cause: new ModelUnavailableError(["primary/x"]) });
   assert.ok(findModelUnavailable(wrapped) instanceof ModelUnavailableError);
+});
+
+test("GET /state defaults to 24h and returns only overall aggregate metadata", async () => {
+  const now = new Date("2026-12-03T10:00:00.000Z");
+  const requestStore = new SqliteRequestStore(":memory:");
+  const records = [
+    {
+      id: "00000000-0000-4000-8000-000000000011",
+      startedAt: "2026-12-02T10:00:00.000Z",
+      completedAt: "2026-12-02T10:00:00.100Z",
+      modelUsed: "provider/model:free",
+      promptTokens: 10,
+      durationMs: 100,
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000012",
+      startedAt: "2026-12-03T10:00:00.000Z",
+      completedAt: "2026-12-03T10:00:00.300Z",
+      route: null,
+      modelUsed: null,
+      promptTokens: null,
+      status: "error" as const,
+      statusCode: 500,
+      durationMs: 300,
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000013",
+      startedAt: "2026-12-02T09:59:59.999Z",
+      completedAt: "2026-12-02T10:00:00.010Z",
+      durationMs: 11,
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000014",
+      startedAt: "2026-12-03T10:00:00.001Z",
+      completedAt: "2026-12-03T10:00:00.301Z",
+      durationMs: 300,
+    },
+  ];
+
+  try {
+    for (const record of records) {
+      const { durationMs = 50, ...recordFields } = record;
+      await requestStore.save(
+        {
+          userId: "private-user",
+          route: "react",
+          modelUsed: "provider/model:free",
+          promptTokens: 10,
+          latencyMs: 5,
+          status: "ok",
+          statusCode: 200,
+          metrics: { secret: "private-metrics" },
+          ...recordFields,
+          durationMs,
+        },
+        [{ type: "answer", node: "react", content: "private-trace" }],
+      );
+    }
+
+    const app = createChatAppCore({
+      requestStore,
+      now: () => now,
+      chatService: { async run() { return fakeResult; } },
+    });
+    const running = await listen(app);
+
+    try {
+      const response = await fetch(`${running.url}/state`);
+      const body = await response.json();
+      assert.equal(response.status, 200);
+      assert.deepEqual(body.summary, {
+        since: "24h",
+        from: "2026-12-02T10:00:00.000Z",
+        to: "2026-12-03T10:00:00.000Z",
+        total: 2,
+        errors: 1,
+        promptTokens: 10,
+        requestsWithPromptTokens: 1,
+        cost: null,
+        p50DurationMs: 100,
+        p95DurationMs: 300,
+      });
+
+      const explicit = await fetch(`${running.url}/state?since=1h`);
+      assert.equal(explicit.status, 200);
+      assert.equal((await explicit.json()).summary.total, 1);
+
+      const serialized = JSON.stringify(body);
+      for (const privateValue of [
+        "private-user",
+        "private-metrics",
+        "private-trace",
+        records[0]!.id,
+      ]) {
+        assert.equal(serialized.includes(privateValue), false);
+      }
+    } finally {
+      await close(running.server);
+    }
+  } finally {
+    requestStore.close();
+  }
+});
+
+test("GET /state rejects malformed and out-of-range since values", async () => {
+  const app = createChatApp({ chatService: { async run() { return fakeResult; } } });
+  const running = await listen(app);
+
+  try {
+    for (const since of ["0m", "1.5h", "31d"]) {
+      const response = await fetch(`${running.url}/state?since=${encodeURIComponent(since)}`);
+      assert.equal(response.status, 400, since);
+      assert.ok(Array.isArray((await response.json()).issues), since);
+    }
+  } finally {
+    await close(running.server);
+  }
+});
+
+test("GET /state returns route and model groups with explicit unknown keys last", async () => {
+  const requestStore = new SqliteRequestStore(":memory:");
+  const createdAt = "2026-12-03T09:00:00.000Z";
+  const records = [
+    {
+      id: "00000000-0000-4000-8000-000000000021",
+      route: "react" as const,
+      modelUsed: "provider/model:free",
+      promptTokens: 10,
+      status: "ok" as const,
+      statusCode: 200,
+      durationMs: 10,
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000022",
+      route: "plan-and-execute" as const,
+      modelUsed: "provider/paid",
+      promptTokens: 20,
+      status: "ok" as const,
+      statusCode: 200,
+      durationMs: 20,
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000023",
+      route: null,
+      modelUsed: null,
+      promptTokens: null,
+      status: "error" as const,
+      statusCode: 500,
+      durationMs: 30,
+    },
+  ];
+
+  try {
+    for (const [index, record] of records.entries()) {
+      await requestStore.save(
+        {
+          userId: null,
+          latencyMs: null,
+          metrics: null,
+          startedAt: createdAt,
+          completedAt: `2026-12-03T09:00:00.0${index + 1}Z`,
+          ...record,
+        },
+        [],
+      );
+    }
+
+    const app = createChatAppCore({
+      requestStore,
+      now: () => new Date("2026-12-03T10:00:00.000Z"),
+      chatService: { async run() { return fakeResult; } },
+    });
+    const running = await listen(app);
+
+    try {
+      const response = await fetch(`${running.url}/state`);
+      const body = await response.json();
+      assert.equal(response.status, 200);
+      assert.deepEqual(
+        body.byRoute.map((group: { route: string | null }) => group.route),
+        ["plan-and-execute", "react", null],
+      );
+      assert.deepEqual(
+        body.byModel.map((group: { model: string | null }) => group.model),
+        ["provider/model:free", "provider/paid", null],
+      );
+    } finally {
+      await close(running.server);
+    }
+  } finally {
+    requestStore.close();
+  }
+});
+
+test("GET /state returns zero aggregates and empty groups for an empty window", async () => {
+  const app = createChatApp({
+    now: () => new Date("2026-12-03T10:00:00.000Z"),
+    chatService: { async run() { return fakeResult; } },
+  });
+  const running = await listen(app);
+
+  try {
+    const response = await fetch(`${running.url}/state?since=1m`);
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(body.summary.total, 0);
+    assert.equal(body.summary.errors, 0);
+    assert.equal(body.summary.promptTokens, 0);
+    assert.equal(body.summary.requestsWithPromptTokens, 0);
+    assert.equal(body.summary.cost, 0);
+    assert.equal(body.summary.p50DurationMs, null);
+    assert.equal(body.summary.p95DurationMs, null);
+    assert.deepEqual(body.byRoute, []);
+    assert.deepEqual(body.byModel, []);
+  } finally {
+    await close(running.server);
+  }
 });

@@ -2,6 +2,16 @@ import express from "express";
 import type { ErrorRequestHandler, Express } from "express";
 import { z } from "zod";
 import { RECALL_LIMIT, userIdSchema } from "../memory/memory-store.ts";
+import { log, type Logger } from "../obs/logger.ts";
+import {
+  requestRecordSchema,
+  requestTraceEventSchema,
+  type RequestStore,
+} from "../models/request-store.ts";
+import {
+  requestStateResponseSchema,
+  sinceDurationSchema,
+} from "../models/request-state.ts";
 import {
   ConversationNotFoundError,
   ModelUnavailableError,
@@ -9,6 +19,7 @@ import {
   type ChatRequest,
   type ChatRunOptions,
 } from "../services/chat.ts";
+import { createRequestStateService } from "../services/request-state.ts";
 
 const chatRequestSchema = z.object({
   message: z.string().trim().min(1),
@@ -19,7 +30,6 @@ const chatRequestSchema = z.object({
   conversationId: z.uuid().optional(),
   userId: userIdSchema.optional(),
 });
-
 // Every `/chat` trace event names the graph node that produced it (feature 015).
 const nodeSchema = z.enum([
   "context",
@@ -133,7 +143,10 @@ export interface ChatAppOptions {
   chatService: {
     run(request: ChatRequest, options?: ChatRunOptions): Promise<unknown>;
   };
+  requestStore: RequestStore;
+  logger?: Logger;
   timeoutMs?: number;
+  now?: () => Date;
 }
 
 const DEFAULT_TIMEOUT_MS = 180_000;
@@ -145,6 +158,23 @@ class RequestTimeoutError extends Error {
   }
 }
 
+interface ChatRequestContext {
+  id: string;
+  startedAt: string;
+  startedAtMs: number;
+}
+
+interface ChatRecordDetails {
+  request?: ChatRequest;
+  result?: z.infer<typeof chatResultSchema>;
+}
+
+interface ErrorResponse {
+  statusCode: number;
+  body: Record<string, unknown>;
+  errorType: string;
+}
+
 function isMalformedJson(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -152,6 +182,55 @@ function isMalformedJson(error: unknown): boolean {
     "type" in error &&
     error.type === "entity.parse.failed"
   );
+}
+
+function responseForChatError(error: unknown): ErrorResponse {
+  if (isMalformedJson(error)) {
+    return {
+      statusCode: 400,
+      body: {
+        issues: [{ code: "invalid_json", path: [], message: "Malformed JSON body" }],
+      },
+      errorType: "MalformedJsonError",
+    };
+  }
+  if (error instanceof UnknownStrategyError) {
+    return {
+      statusCode: 422,
+      body: { error: "Unknown strategy", strategy: error.strategy },
+      errorType: "UnknownStrategyError",
+    };
+  }
+  if (error instanceof ConversationNotFoundError) {
+    return {
+      statusCode: 404,
+      body: { error: "Conversation not found", conversationId: error.conversationId },
+      errorType: "ConversationNotFoundError",
+    };
+  }
+  if (error instanceof RequestTimeoutError) {
+    return {
+      statusCode: 504,
+      body: { error: "Request timed out" },
+      errorType: "RequestTimeoutError",
+    };
+  }
+  if (findModelUnavailable(error)) {
+    return {
+      statusCode: 503,
+      body: { error: "Model unavailable" },
+      errorType: "ModelUnavailableError",
+    };
+  }
+  return {
+    statusCode: 500,
+    body: { error: "Chat processing failed" },
+    errorType: "ChatProcessingError",
+  };
+}
+
+function routeFromResult(result: z.infer<typeof chatResultSchema> | undefined) {
+  return result?.trace.find((event) => event.type === "route")?.route ?? null;
 }
 
 /**
@@ -217,11 +296,53 @@ export function createChatApp(options: ChatAppOptions): Express {
   }
 
   const app = express();
+  const logger = options.logger ?? log;
+  const requestStateService = createRequestStateService({
+    requestStore: options.requestStore,
+    now: options.now ?? (() => new Date()),
+  });
+  const corsOrigins = new Set(
+    (process.env.OPSPILOT_CORS_ORIGINS ?? "")
+      .split(",")
+      .map((origin) => origin.trim())
+      .filter((origin) => origin.length > 0),
+  );
+  app.use((request, response, next) => {
+    const origin = request.headers.origin;
+    if (typeof origin === "string" && corsOrigins.has(origin)) {
+      response.setHeader("Access-Control-Allow-Origin", origin);
+      response.setHeader("Vary", "Origin");
+      response.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+      response.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Request-Id");
+    }
+    if (request.method === "OPTIONS") {
+      response.status(204).end();
+      return;
+    }
+    next();
+  });
+  app.use((request, response, next) => {
+    if (
+      request.method === "POST" &&
+      (request.path === "/chat" || request.path === "/opspilot/chat")
+    ) {
+      const startedAt = new Date();
+      const context: ChatRequestContext = {
+        id: globalThis.crypto.randomUUID(),
+        startedAt: startedAt.toISOString(),
+        startedAtMs: performance.now(),
+      };
+      response.locals.chatRequestContext = context;
+      response.setHeader("X-request-Id", context.id);
+    }
+    next();
+  });
   app.use(express.json());
-  app.post("/chat", async (request, response, next) => {
+  const chatHandler = async (request: express.Request, response: express.Response, next: express.NextFunction): Promise<void> => {
+    const context = response.locals.chatRequestContext as ChatRequestContext;
     const parsed = chatRequestSchema.safeParse(request.body);
     if (!parsed.success) {
-      response.status(400).json({ issues: parsed.error.issues });
+      await sendChatResponse(response, context, 400, { issues: parsed.error.issues }, {}, "ValidationError");
       return;
     }
 
@@ -232,65 +353,144 @@ export function createChatApp(options: ChatAppOptions): Express {
           timeoutMs,
         ),
       );
-      response.status(200).json({
+      await sendChatResponse(response, context, 200, {
         conversationId: result.conversationId,
         answer: result.answer,
         trace: result.trace,
         metrics: result.metrics,
-      });
+      }, { request: parsed.data, result });
+    } catch (error) {
+      const mapped = responseForChatError(error);
+      await sendChatResponse(
+        response,
+        context,
+        mapped.statusCode,
+        mapped.body,
+        { request: parsed.data },
+        mapped.errorType,
+      );
+    }
+  };
+  app.post("/chat", chatHandler);
+  app.post("/opspilot/chat", chatHandler);
+  app.get("/requests/:id", async (request, response, next) => {
+    const parsedId = z.uuid().safeParse(request.params.id);
+    if (!parsedId.success) {
+      response.status(400).json({ issues: parsedId.error.issues });
+      return;
+    }
+    try {
+      const stored = await options.requestStore.get(parsedId.data);
+      if (stored === null) {
+        response.status(404).json({ error: "Request not found" });
+        return;
+      }
+      const result = z
+        .object({ request: requestRecordSchema, trace: z.array(requestTraceEventSchema) })
+        .parse(stored);
+      response.status(200).json(result);
     } catch (error) {
       next(error);
     }
   });
+  app.get("/state", async (request, response, next) => {
+    const parsedSince = sinceDurationSchema.safeParse(request.query.since ?? "24h");
+    if (!parsedSince.success) {
+      response.status(400).json({ issues: parsedSince.error.issues });
+      return;
+    }
+
+    try {
+      const result = requestStateResponseSchema.parse(
+        await requestStateService.get(parsedSince.data),
+      );
+      response.status(200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  async function sendChatResponse(
+    response: Parameters<ErrorRequestHandler>[2],
+    context: ChatRequestContext,
+    statusCode: number,
+    body: Record<string, unknown>,
+    details: ChatRecordDetails = {},
+    errorType?: string,
+  ): Promise<void> {
+    const { request: chatRequest, result } = details;
+    const route = routeFromResult(result);
+    const metrics = result?.metrics;
+    const record = requestRecordSchema.parse({
+      id: context.id,
+      userId: chatRequest?.userId ?? null,
+      route,
+      modelUsed: metrics?.modelUsed ?? null,
+      promptTokens: metrics?.promptTokens ?? null,
+      latencyMs: metrics?.latencyMs ?? null,
+      status: statusCode >= 200 && statusCode < 300 ? "ok" : "error",
+      statusCode,
+      durationMs: Math.max(0, performance.now() - context.startedAtMs),
+      startedAt: context.startedAt,
+      completedAt: new Date(Math.max(Date.now(), Date.parse(context.startedAt))).toISOString(),
+      metrics: metrics === undefined ? null : { ...metrics },
+    });
+
+    try {
+      await options.requestStore.save(record, result?.trace ?? []);
+    } catch {
+      logger.error({
+        event: "chat.request.persist_failed",
+        requestId: context.id,
+        node: "response",
+        type: "failed",
+        statusCode: 500,
+        errorType: "RequestPersistenceError",
+      });
+      response.status(500).json({ error: "Chat processing failed", requestId: context.id });
+      return;
+    }
+
+    if (errorType === undefined) {
+      logger.info({
+        event: "chat.request.completed",
+        requestId: context.id,
+        node: "response",
+        type: "done",
+        route: record.route ?? undefined,
+        tokens: record.promptTokens,
+        statusCode,
+        durationMs: record.durationMs,
+      });
+    } else {
+      logger.error({
+        event: "chat.request.failed",
+        requestId: context.id,
+        node: "response",
+        type: "failed",
+        statusCode,
+        durationMs: record.durationMs,
+        errorType,
+      });
+    }
+    response.status(statusCode).json({ ...body, requestId: context.id });
+  }
+
   const errorHandler: ErrorRequestHandler = (error, _request, response, next) => {
     if (response.headersSent) {
       next(error);
       return;
     }
-    if (isMalformedJson(error)) {
-      response.status(400).json({
-        issues: [
-          {
-            code: "invalid_json",
-            path: [],
-            message: "Malformed JSON body",
-          },
-        ],
-      });
+    const context = response.locals.chatRequestContext as ChatRequestContext | undefined;
+    if (!context) {
+      const mapped = responseForChatError(error);
+      response.status(mapped.statusCode).json(mapped.body);
       return;
     }
-    if (error instanceof UnknownStrategyError) {
-      response.status(422).json({
-        error: "Unknown strategy",
-        strategy: error.strategy,
-      });
-      return;
-    }
-    if (error instanceof ConversationNotFoundError) {
-      response.status(404).json({
-        error: "Conversation not found",
-        conversationId: error.conversationId,
-      });
-      return;
-    }
-    if (error instanceof RequestTimeoutError) {
-      response.status(504).json({ error: "Request timed out" });
-      return;
-    }
-    // No model could answer (feature 016). Checked after the timeout, so a turn that ran out of time
-    // keeps its 504. The body carries no model ids or provider text; those go only to the log.
-    const unavailable = findModelUnavailable(error);
-    if (unavailable) {
-      console.error("Chat request failed: no model available.", {
-        models: unavailable.models,
-        error: error instanceof Error ? error.name : typeof error,
-      });
-      response.status(503).json({ error: "Model unavailable" });
-      return;
-    }
-
-    console.error("Chat request failed.", error);
-    response.status(500).json({ error: "Chat processing failed" });
+    const mapped = responseForChatError(error);
+    void sendChatResponse(response, context, mapped.statusCode, mapped.body, {}, mapped.errorType).catch(
+      next,
+    );
   };
   app.use(errorHandler);
   return app;
